@@ -133,3 +133,22 @@ jobs:
 
       - run: go mod tidy
       - run: go build ./...
+
+  # ==================== Rail Simulator ====================
+  rail-simulator:
+    name: Rail Simulator (Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rail-simulator
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - run: go mod tidy
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...

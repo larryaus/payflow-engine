@@ -12,6 +12,7 @@ import com.payflow.payment.domain.RefundStatus;
 import com.payflow.payment.exception.PaymentException;
 import com.payflow.payment.repository.PaymentOrderRepository;
 import com.payflow.payment.repository.RefundOrderRepository;
+import com.payflow.payment.routing.Rail;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -139,6 +140,18 @@ class RefundServiceTest {
 
         assertThatThrownBy(() -> refund(1))
                 .extracting(RefundServiceTest::errorCode).isEqualTo("INVALID_AMOUNT");
+        verifyNoInteractions(accountClient, ledgerClient);
+    }
+
+    @Test
+    void externalPaymentReleasesKeyBeforeAnyReservationOrMoneyCall() {
+        payment.setRail(Rail.NPP);
+        assertThatThrownBy(() -> refund(10))
+                .isInstanceOf(PaymentException.class)
+                .hasMessage("Refunds are only supported for internal transfers")
+                .extracting(RefundServiceTest::errorCode).isEqualTo("INVALID_STATUS");
+        verify(idempotencyFilter).release(KEY);
+        verify(refundRepository, never()).save(any());
         verifyNoInteractions(accountClient, ledgerClient);
     }
 

@@ -2,6 +2,8 @@ export type PaymentStatus =
   | 'CREATED'
   | 'PENDING'
   | 'PROCESSING'
+  | 'SUBMITTED'
+  | 'CANCELLING'
   | 'COMPLETED'
   | 'FAILED'
   | 'REJECTED'
@@ -14,6 +16,7 @@ export interface PaymentOrder {
   amount: number; // 单位: 分
   currency: string;
   status: PaymentStatus;
+  rail: 'INTERNAL' | 'NPP' | 'BECS' | 'RITS' | 'SWIFT';
   payment_method: string;
   memo?: string;
   created_at: string;

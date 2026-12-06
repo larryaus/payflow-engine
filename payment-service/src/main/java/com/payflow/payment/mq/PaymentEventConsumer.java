@@ -47,7 +47,7 @@ public class PaymentEventConsumer {
         }
     }
 
-    private void restoreTraceId(ConsumerRecord<String, String> record) {
+    static void restoreTraceId(ConsumerRecord<String, String> record) {
         Header header = record.headers().lastHeader(TraceFilter.TRACE_HEADER);
         String traceId = (header != null)
                 ? new String(header.value(), StandardCharsets.UTF_8)

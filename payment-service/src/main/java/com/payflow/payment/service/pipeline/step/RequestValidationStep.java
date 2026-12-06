@@ -4,6 +4,7 @@ import com.payflow.payment.controller.PaymentController.CreatePaymentRequest;
 import com.payflow.payment.exception.PaymentException;
 import com.payflow.payment.service.pipeline.PaymentCreationContext;
 import com.payflow.payment.service.pipeline.PaymentCreationStep;
+import com.payflow.payment.routing.PayeeRepository;
 import org.springframework.stereotype.Component;
 
 /**
@@ -14,25 +15,34 @@ import org.springframework.stereotype.Component;
 @Component
 public class RequestValidationStep implements PaymentCreationStep {
 
-    /** 账户余额和账本只记 CNY,未做汇率换算之前不接受其他币种 */
-    public static final String SUPPORTED_CURRENCY = "CNY";
+    /** 账户余额和账本只记 AUD,未做汇率换算之前不接受其他币种 */
+    public static final String SUPPORTED_CURRENCY = "AUD";
 
     private static final int MAX_ACCOUNT_LENGTH = 32;
     private static final int MAX_PAYMENT_METHOD_LENGTH = 32;
     private static final int MAX_MEMO_LENGTH = 256;
     private static final int MAX_CALLBACK_URL_LENGTH = 512;
 
+    private final PayeeRepository payees;
+
+    public RequestValidationStep(PayeeRepository payees) {
+        this.payees = payees;
+    }
+
     @Override
     public void execute(PaymentCreationContext ctx) {
         validate(ctx.getRequest());
     }
 
-    static void validate(CreatePaymentRequest req) {
+    private void validate(CreatePaymentRequest req) {
         if (req == null) {
             throw invalid("Request body is required");
         }
         requireText(req.from_account(), "from_account", MAX_ACCOUNT_LENGTH);
         requireText(req.to_account(), "to_account", MAX_ACCOUNT_LENGTH);
+        if (req.from_account().startsWith("SETTLE_") || req.to_account().startsWith("SETTLE_")) {
+            throw invalid("Settlement accounts cannot be used in customer payments");
+        }
         if (req.from_account().equals(req.to_account())) {
             throw invalid("from_account and to_account must differ");
         }
@@ -45,6 +55,9 @@ public class RequestValidationStep implements PaymentCreationStep {
         requireText(req.payment_method(), "payment_method", MAX_PAYMENT_METHOD_LENGTH);
         maxLength(req.memo(), "memo", MAX_MEMO_LENGTH);
         maxLength(req.callback_url(), "callback_url", MAX_CALLBACK_URL_LENGTH);
+        if (payees.findByPayeeId(req.from_account()).isPresent()) {
+            throw invalid("from_account cannot be an external payee");
+        }
     }
 
     private static void requireText(String value, String field, int maxLength) {

@@ -36,6 +36,7 @@ public class PaymentService {
     private final PaymentEventProducer eventProducer;
     private final RedissonClient redissonClient;
     private final AuditService auditService;
+    private final RailSubmissionService railSubmission;
 
     public PaymentService(
             PaymentOrderRepository paymentOrderRepository,
@@ -44,7 +45,8 @@ public class PaymentService {
             LedgerClient ledgerClient,
             PaymentEventProducer eventProducer,
             RedissonClient redissonClient,
-            AuditService auditService) {
+            AuditService auditService,
+            RailSubmissionService railSubmission) {
         this.paymentOrderRepository = paymentOrderRepository;
         this.paymentCreationPipeline = paymentCreationPipeline;
         this.accountClient = accountClient;
@@ -52,6 +54,7 @@ public class PaymentService {
         this.eventProducer = eventProducer;
         this.redissonClient = redissonClient;
         this.auditService = auditService;
+        this.railSubmission = railSubmission;
     }
 
     /**
@@ -78,9 +81,14 @@ public class PaymentService {
     public void processPaymentAsync(String paymentId) {
         PaymentOrder order = getPayment(paymentId);
 
-        if (order.getStatus() != PaymentStatus.PENDING) {
+        if (order.getStatus() != PaymentStatus.PENDING || order.getReconcileNote() != null) {
             log.info("Payment {} already in status {}, skipping async processing (duplicate delivery)",
                     paymentId, order.getStatus());
+            return;
+        }
+
+        if (order.getRail().isExternal()) {
+            railSubmission.submit(order);
             return;
         }
 

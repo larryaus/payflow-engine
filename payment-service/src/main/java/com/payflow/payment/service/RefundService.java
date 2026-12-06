@@ -130,6 +130,9 @@ public class RefundService {
         PaymentOrder payment = paymentOrderRepository.findByPaymentId(paymentId)
                 .orElseThrow(() -> new PaymentException("NOT_FOUND", "Payment not found"));
 
+        if (payment.getRail().isExternal()) {
+            throw new PaymentException("INVALID_STATUS", "Refunds are only supported for internal transfers");
+        }
         if (payment.getStatus() != PaymentStatus.COMPLETED) {
             throw new PaymentException("INVALID_STATUS", "Only completed payments can be refunded");
         }

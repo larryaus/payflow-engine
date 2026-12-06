@@ -1,4 +1,8 @@
 spring:
+  kafka:
+    producer:
+      properties:
+        max.block.ms: 5000
   cloud:
     openfeign:
       circuitbreaker:

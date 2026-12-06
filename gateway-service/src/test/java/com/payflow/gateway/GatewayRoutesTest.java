@@ -73,6 +73,9 @@ class GatewayRoutesTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "/api/v1/accounts/holds?reference_id=PAY_1&account_id=acc001&amount=100",
+            "/api/v1/accounts/holds/PAY_1/capture?to_account=SETTLE_NPP",
+            "/api/v1/accounts/holds/PAY_1/release?account_id=acc001",
             "/api/v1/accounts/freeze?account_id=acc001&amount=100",
             "/api/v1/accounts/unfreeze?account_id=acc001&amount=100",
             "/api/v1/accounts/transfer?from_account=acc001&to_account=acc002&amount=100",
@@ -86,7 +89,7 @@ class GatewayRoutesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/api/v1/accounts", "/api/v1/accounts/acc001/balance",
+    @ValueSource(strings = {"/api/v1/accounts", "/api/v1/accounts/acc001/balance", "/api/v1/accounts/holds/PAY_1",
             "/api/v1/ledger/entries?payment_id=X", "/api/v1/ledger/verify", "/api/v1/notify/health"})
     void readEndpointsStillReachTheBackend(String uri) {
         client.get().uri(uri).exchange().expectStatus().isOk();
