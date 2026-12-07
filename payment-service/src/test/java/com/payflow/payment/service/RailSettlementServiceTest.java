@@ -12,7 +12,12 @@ import com.payflow.payment.mq.RailSettlementConsumer;
 import com.payflow.payment.repository.PaymentOrderRepository;
 import com.payflow.payment.routing.Rail;
 import com.payflow.payment.service.PaymentServiceTest.VersionedOrderStore;
+import com.payflow.payment.workflow.PaymentWorkflow;
+import com.payflow.payment.workflow.PaymentWorkflowIds;
 import feign.FeignException;
+import io.temporal.api.common.v1.WorkflowExecution;
+import io.temporal.client.WorkflowClient;
+import io.temporal.client.WorkflowNotFoundException;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,6 +49,9 @@ class RailSettlementServiceTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final RailSettlementService service = new RailSettlementService(orders, accounts, ledger, events,
             locks, new RailReconciliation(orders, audit, mapper), audit);
+    private final WorkflowClient workflows = mock(WorkflowClient.class);
+    private final PaymentWorkflow workflow = mock(PaymentWorkflow.class);
+    private final RailSettlementConsumer consumer = new RailSettlementConsumer(mapper, service, workflows);
 
     @BeforeEach
     void setUp() {
@@ -54,6 +62,7 @@ class RailSettlementServiceTest {
             return true;
         });
         seed(SUBMITTED, null);
+        when(workflows.newWorkflowStub(PaymentWorkflow.class, PaymentWorkflowIds.of(ID))).thenReturn(workflow);
     }
 
     @Test
@@ -227,10 +236,20 @@ class RailSettlementServiceTest {
     }
 
     @Test
+    void consumerSignalsTheRunningWorkflowInsteadOfTouchingTheOrder() throws Exception {
+        consumer.onSettlement(record(ID, "{\"payment_id\":\"PAY-1\",\"rail\":\"NPP\",\"result\":\"SETTLED\","
+                + "\"network_reference\":\"ref-1\"}"));
+
+        verify(workflow).railSettled(new RailSettlement(ID, Rail.NPP, SETTLED, "ref-1", null));
+        verifyNoInteractions(orders, locks, accounts, ledger, events);
+    }
+
+    @Test
     void consumerAllowsAnAbsentReferenceAndBoundsTheStoredReason() throws Exception {
+        noRunningWorkflow();
         String payload = "{\"payment_id\":\"PAY-1\",\"rail\":\"NPP\",\"result\":\"REJECTED\",\"reason\":\""
                 + "x".repeat(300) + "\"}";
-        new RailSettlementConsumer(mapper, service).onSettlement(record(ID, payload));
+        consumer.onSettlement(record(ID, payload));
         assertThat(row().getStatus()).isEqualTo(FAILED);
         assertThat(row().getRailReference()).isNull();
         assertThat(row().getRailResultReason()).isEqualTo("x".repeat(256));
@@ -247,9 +266,14 @@ class RailSettlementServiceTest {
                     + "\"12345678901234567890123456789012345678901234567890123456789012345\"}"
     })
     void malformedEventsNeverReachTheOrder(String payload) {
-        RailSettlementConsumer consumer = new RailSettlementConsumer(mapper, service);
         assertThatThrownBy(() -> consumer.onSettlement(record(ID, payload))).isInstanceOf(IllegalArgumentException.class);
-        verifyNoInteractions(orders, locks, accounts, ledger, events);
+        verifyNoInteractions(workflows, orders, locks, accounts, ledger, events);
+    }
+
+    /** 工作流已经结束: consumer 直接交给 RailSettlementService */
+    private void noRunningWorkflow() {
+        doThrow(new WorkflowNotFoundException(WorkflowExecution.newBuilder().setWorkflowId(PaymentWorkflowIds.of(ID))
+                .build(), "PaymentWorkflow", null)).when(workflow).railSettled(any());
     }
 
     private ConsumerRecord<String, String> record(String key, String payload) {

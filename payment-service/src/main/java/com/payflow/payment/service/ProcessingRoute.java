@@ -6,7 +6,7 @@ package com.payflow.payment.service;
 public enum ProcessingRoute {
     /** 订单已不是 PENDING 或已标记对账: 不做任何资金操作 */
     SKIP,
-    /** 外部清算渠道: 已交给 RailSubmissionService, 由 rail.settlement 和 RailSweeper 收尾 */
+    /** 外部清算渠道: 订单仍是 PENDING, 由工作流通过 RailProcessing 提交, 再等待 rail.settlement 的结算信号 */
     EXTERNAL,
     /** 内部转账: 订单已在账户锁内从 PENDING 推进到 PROCESSING, 由工作流执行 冻结 → 记账 → 转账 */
     INTERNAL,

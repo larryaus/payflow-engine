@@ -15,23 +15,25 @@ import com.payflow.payment.service.PaymentServiceTest.VersionedOrderStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.InOrder;
 
-import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 
 import static com.payflow.payment.domain.PaymentStatus.*;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
-class RailSweeperTest {
+/**
+ * RailProcessing.recheck: 工作流的计时器到期时做的事 (取代原来的 RailSweeper)。
+ */
+class RailProcessingTest {
     private static final String ID = "PAY-1";
     private static final String FROM = "acc001";
     private static final String PAYEE_ID = "payee-1";
-    private static final Instant STALE = Instant.now().minusSeconds(3600);
+    private static final Instant EARLIER = Instant.now().minusSeconds(3600);
     private final VersionedOrderStore store = new VersionedOrderStore();
     private final PaymentOrderRepository orders = mock(PaymentOrderRepository.class);
     private final AccountClient accounts = mock(AccountClient.class);
@@ -46,8 +48,7 @@ class RailSweeperTest {
             events, locks, reconciliation, audit);
     private final RailSettlementService settlement = new RailSettlementService(orders, accounts, ledger,
             events, locks, reconciliation, audit);
-    private final RailSweeper sweeper = new RailSweeper(orders, submission, settlement, locks, audit,
-            Duration.ofMinutes(2));
+    private final RailProcessing rails = new RailProcessing(orders, submission, settlement, locks, audit);
 
     @BeforeEach
     void setUp() {
@@ -61,36 +62,39 @@ class RailSweeperTest {
     }
 
     @Test
-    void staleUnclaimedSubmissionRepublishesThenRefreshesTimestamp() {
-        select(order(SUBMITTED));
+    void unclaimedSubmissionIsRepublishedThenTimestamped() {
+        store.insert(order(SUBMITTED));
 
-        sweeper.sweep();
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.IN_FLIGHT);
 
         InOrder flow = inOrder(events, orders);
         flow.verify(events).sendRailSubmission(argThat(o -> ID.equals(o.getPaymentId())), same(payee));
         flow.verify(orders).save(any());
-        assertThat(row().getUpdatedAt()).isAfter(STALE);
+        assertThat(row().getUpdatedAt()).isAfter(EARLIER);
         assertThat(row().getStatus()).isEqualTo(SUBMITTED);
         assertThat(row().getRailResult()).isNull();
+        verify(audit).log("RAIL_RESUBMITTED", "PAYMENT", ID, null, "SUCCESS", null);
         verifyNoInteractions(accounts, ledger);
     }
 
     @Test
-    void failedPublishLeavesOrderStaleForNextSweep() {
-        select(order(SUBMITTED));
+    void failedRepublishPropagatesSoTheWorkflowRetries() {
+        store.insert(order(SUBMITTED));
         doThrow(new IllegalStateException("Kafka down")).when(events).sendRailSubmission(any(), any());
-        sweeper.sweep();
+
+        assertThatThrownBy(() -> rails.recheck(ID)).hasMessage("Kafka down");
+
         verify(orders, never()).save(any());
-        assertThat(row().getUpdatedAt()).isEqualTo(STALE);
+        assertThat(row().getUpdatedAt()).isEqualTo(EARLIER);
     }
 
     @Test
-    void staleClaimResumesSettlementWithoutPublishingAnotherSubmission() {
+    void claimedResultIsResumedWithoutAnotherSubmission() {
         PaymentOrder order = order(SUBMITTED);
         order.setRailResult("SETTLED");
-        select(order);
+        store.insert(order);
 
-        sweeper.sweep();
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
 
         assertThat(row().getStatus()).isEqualTo(COMPLETED);
         InOrder flow = inOrder(ledger, accounts, events);
@@ -101,21 +105,23 @@ class RailSweeperTest {
     }
 
     @Test
-    void staleProcessingMustDurablyWinCancellationBeforeReleasingHold() {
-        select(order(PROCESSING));
-        sweeper.sweep();
+    void unfinishedSubmissionMustDurablyWinCancellationBeforeReleasingHold() {
+        store.insert(order(PROCESSING));
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
         InOrder flow = inOrder(orders, accounts, events);
         flow.verify(orders).save(argThat(o -> o.getStatus() == CANCELLING));
         flow.verify(accounts).releaseHold(ID, FROM);
         flow.verify(orders).save(argThat(o -> o.getStatus() == FAILED));
-        flow.verify(events).sendPaymentFailed(any(), anyString());
+        flow.verify(events).sendPaymentFailed(any(), contains(RailProcessing.UNFINISHED_SUBMISSION));
         assertThat(row().getStatus()).isEqualTo(FAILED);
         verifyNoInteractions(ledger);
     }
 
     @Test
     void processingThatLostTheCancellationRaceNeverReleases() {
-        select(order(PROCESSING));
+        store.insert(order(PROCESSING));
         doAnswer(invocation -> {
             PaymentOrder winner = row();
             winner.transitTo(SUBMITTED);
@@ -123,75 +129,96 @@ class RailSweeperTest {
             return store.save(invocation.getArgument(0)); // stale CANCELLING write
         }).when(orders).save(any());
 
-        sweeper.sweep();
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.IN_FLIGHT);
 
         assertThat(row().getStatus()).isEqualTo(SUBMITTED);
         verifyNoInteractions(accounts, ledger, events);
     }
 
     @Test
-    void staleCancellingResumesReleaseAndFinishesFailure() {
-        select(order(CANCELLING));
-        sweeper.sweep();
+    void cancellationIsResumedAndFinishesTheFailure() {
+        store.insert(order(CANCELLING));
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
         InOrder flow = inOrder(accounts, orders, events);
         flow.verify(accounts).releaseHold(ID, FROM);
         flow.verify(orders).save(argThat(o -> o.getStatus() == FAILED));
-        flow.verify(events).sendPaymentFailed(any(), anyString());
+        flow.verify(events).sendPaymentFailed(any(), contains(RailProcessing.RESUMED_CANCELLATION));
         assertThat(row().getStatus()).isEqualTo(FAILED);
     }
 
-    @ParameterizedTest
-    @CsvSource({"NPP,true,false", "INTERNAL,false,false", "NPP,false,true"})
-    void notedInternalOrFreshRowsAreIgnored(Rail rail, boolean noted, boolean fresh) {
-        PaymentOrder order = order(SUBMITTED);
-        order.setRail(rail);
-        if (noted) {
-            order.setReconcileNote("Inspect manually");
-        }
-        if (fresh) {
-            order.setUpdatedAt(Instant.now());
-        }
-        select(order);
-
-        sweeper.sweep();
-
-        verifyNoInteractions(accounts, ledger, events);
-        verify(orders, never()).save(any());
-    }
-
     @Test
-    void changedSelectionIsSkippedAfterTakingTheLock() {
-        select(order(PROCESSING));
-        PaymentOrder fresh = row();
-        fresh.transitTo(SUBMITTED);
-        fresh.setUpdatedAt(STALE);
-        store.save(fresh);
+    void pendingOrderThatNeverGotClaimedIsSubmittedAgain() {
+        store.insert(order(PENDING));
 
-        sweeper.sweep();
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.IN_FLIGHT);
 
-        verifyNoInteractions(accounts, ledger, events);
-        verify(orders, never()).save(any());
         assertThat(row().getStatus()).isEqualTo(SUBMITTED);
+        InOrder flow = inOrder(accounts, events);
+        flow.verify(accounts).createHold(ID, FROM, 300L);
+        flow.verify(events).sendRailSubmission(any(), same(payee));
     }
 
     @Test
-    void claimChangedSinceSelectionDefersWorkToTheNextSweep() {
-        select(order(SUBMITTED));
-        PaymentOrder fresh = row();
-        fresh.setRailResult("SETTLED");
-        store.save(fresh);
+    void busyPayerLockPropagatesSoTheWorkflowRetries() {
+        store.insert(order(SUBMITTED));
+        when(locks.run(eq(FROM), any())).thenReturn(false);
 
-        sweeper.sweep();
+        assertThatThrownBy(() -> rails.recheck(ID)).isInstanceOf(IllegalStateException.class);
 
         verifyNoInteractions(accounts, ledger, events);
         verify(orders, never()).save(any());
     }
 
-    private void select(PaymentOrder order) {
+    @Test
+    void orderThatFinishedWhileWaitingForTheLockIsLeftAlone() {
+        store.insert(order(CANCELLING));
+        when(locks.run(eq(FROM), any())).thenAnswer(inv -> {
+            PaymentOrder finished = row();
+            finished.transitTo(FAILED);
+            store.save(finished);
+            inv.<Runnable>getArgument(1).run();
+            return true;
+        });
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
+        verifyNoInteractions(accounts, ledger, events);
+    }
+
+    @Test
+    void orderMarkedForReconciliationIsFinishedWithoutWork() {
+        PaymentOrder order = order(SUBMITTED);
+        order.setReconcileNote("Inspect manually");
         store.insert(order);
-        PaymentOrder snapshot = row();
-        when(orders.findByStatusInAndUpdatedAtBefore(anyCollection(), any()))
-                .thenReturn(List.of(snapshot));
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
+        verifyNoInteractions(accounts, ledger, events, locks);
+        verify(orders, never()).save(any());
+    }
+
+    @Test
+    void internalOrderIsNeverTouched() {
+        PaymentOrder order = order(PROCESSING);
+        order.setRail(Rail.INTERNAL);
+        store.insert(order);
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
+        verifyNoInteractions(accounts, ledger, events, locks);
+        verify(orders, never()).save(any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentStatus.class, names = {"COMPLETED", "FAILED", "REFUNDED", "REJECTED"})
+    void terminalOrderIsFinishedWithoutWork(PaymentStatus status) {
+        store.insert(order(status));
+
+        assertThat(rails.recheck(ID)).isEqualTo(RailProgress.FINISHED);
+
+        verifyNoInteractions(accounts, ledger, events, locks);
     }
 
     private PaymentOrder row() {
@@ -206,7 +233,7 @@ class RailSweeperTest {
         order.setFromAccount(FROM);
         order.setToAccount(PAYEE_ID);
         order.setAmount(300L);
-        order.setUpdatedAt(STALE);
+        order.setUpdatedAt(EARLIER);
         return order;
     }
 }

@@ -6,9 +6,12 @@ import com.payflow.payment.client.LedgerClient;
 import com.payflow.payment.domain.PaymentOrder;
 import com.payflow.payment.domain.PaymentStatus;
 import com.payflow.payment.mq.PaymentEventProducer;
+import com.payflow.payment.mq.RailSettlement;
 import com.payflow.payment.repository.PaymentOrderRepository;
 import com.payflow.payment.service.PaymentService;
 import com.payflow.payment.service.ProcessingRoute;
+import com.payflow.payment.service.RailProcessing;
+import com.payflow.payment.service.RailProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -19,6 +22,7 @@ public class PaymentActivitiesImpl implements PaymentActivities {
     private static final Logger log = LoggerFactory.getLogger(PaymentActivitiesImpl.class);
 
     private final PaymentService paymentService;
+    private final RailProcessing railProcessing;
     private final AccountClient accountClient;
     private final LedgerClient ledgerClient;
     private final PaymentOrderRepository paymentOrderRepository;
@@ -26,12 +30,14 @@ public class PaymentActivitiesImpl implements PaymentActivities {
     private final AuditService auditService;
 
     public PaymentActivitiesImpl(PaymentService paymentService,
+                                 RailProcessing railProcessing,
                                  AccountClient accountClient,
                                  LedgerClient ledgerClient,
                                  PaymentOrderRepository paymentOrderRepository,
                                  PaymentEventProducer eventProducer,
                                  AuditService auditService) {
         this.paymentService = paymentService;
+        this.railProcessing = railProcessing;
         this.accountClient = accountClient;
         this.ledgerClient = ledgerClient;
         this.paymentOrderRepository = paymentOrderRepository;
@@ -42,6 +48,21 @@ public class PaymentActivitiesImpl implements PaymentActivities {
     @Override
     public ProcessingRoute startProcessing(String paymentId) {
         return paymentService.startProcessing(paymentId);
+    }
+
+    @Override
+    public RailProgress submitToRail(String paymentId) {
+        return railProcessing.submit(paymentId);
+    }
+
+    @Override
+    public RailProgress applySettlement(RailSettlement settlement) {
+        return railProcessing.settle(settlement);
+    }
+
+    @Override
+    public RailProgress recheckRail(String paymentId) {
+        return railProcessing.recheck(paymentId);
     }
 
     @Override

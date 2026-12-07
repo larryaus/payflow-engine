@@ -1,6 +1,8 @@
 package com.payflow.payment.workflow;
 
+import com.payflow.payment.mq.RailSettlement;
 import com.payflow.payment.service.ProcessingRoute;
+import com.payflow.payment.service.RailProgress;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
 import io.temporal.failure.ActivityFailure;
@@ -11,19 +13,34 @@ import io.temporal.workflow.Workflow;
 import org.slf4j.Logger;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Queue;
+import java.util.function.Supplier;
 
 /**
  * 支付异步处理工作流。
  *
- * 只有转账之前的失败才走 Saga 补偿 (逆序: 冲销记账 → 解冻)。转账一旦成功, 资金已经移动,
+ * INTERNAL: 只有转账之前的失败才走 Saga 补偿 (逆序: 冲销记账 → 解冻)。转账一旦成功, 资金已经移动,
  * 之后的任何失败 (保存 COMPLETED / 发布 payment.completed) 只记录 RECONCILE_REQUIRED
  * 并尽力把订单改为 COMPLETED, 绝不补偿。
+ *
+ * 外部渠道: 预留并提交后, 等待 rail.settlement 通过 {@link #railSettled} 送来的结算信号。
+ * 每隔 railRecheckInterval 没有结果就做一次检查 (取代原来的 RailSweeper): 重新发布未认领的提交,
+ * 继续已认领的结果, 取消没提交完的订单。每一步都可以安全重复, 失败只是等下一次检查。
  */
 public class PaymentWorkflowImpl implements PaymentWorkflow {
 
     private static final Logger log = Workflow.getLogger(PaymentWorkflowImpl.class);
 
     static final String ACCOUNT_BUSY_REASON = "账户繁忙,请稍后重试";
+
+    static final Duration DEFAULT_RAIL_RECHECK = Duration.ofMinutes(2);
+
+    /** 每一轮最多检查这么多次就 continue-as-new, 让长时间没有结算的订单历史保持有界 */
+    public static final int RAIL_RECHECKS_PER_RUN = 100;
+
+    /** 信号处理和工作流方法在同一个确定性的工作流线程里执行, 普通队列即可 */
+    private final Queue<RailSettlement> settlements = new ArrayDeque<>();
 
     /** 状态读写、通知、幂等的记账接口 (按 payment_id + entry_type 去重): 可以安全重试 */
     private final PaymentActivities activities = Workflow.newActivityStub(
@@ -49,15 +66,67 @@ public class PaymentWorkflowImpl implements PaymentWorkflow {
     );
 
     @Override
+    public void railSettled(RailSettlement settlement) {
+        settlements.add(settlement);
+    }
+
+    @Override
     public void processPayment(PaymentWorkflowInput input) {
         String paymentId = input.getPaymentId();
+
+        if (input.isAwaitingRail()) {
+            // continue-as-new 之后的新一轮: 订单已经交给外部渠道
+            awaitRail(input, RailProgress.IN_FLIGHT);
+            return;
+        }
 
         ProcessingRoute route = activities.startProcessing(paymentId);
         switch (route) {
             case INTERNAL -> processInternal(input);
+            case EXTERNAL -> awaitRail(input, railStep(paymentId, "submission",
+                    () -> activities.submitToRail(paymentId)));
             case ACCOUNT_BUSY -> fail(paymentId, ACCOUNT_BUSY_REASON);
-            case EXTERNAL -> log.info("Payment {} handed to its external rail", paymentId);
             case SKIP -> log.info("Payment {} skipped: already claimed or marked for reconciliation", paymentId);
+        }
+    }
+
+    /**
+     * 外部渠道: 订单结束 (终态或标记对账) 之前, 结算信号到了就处理信号, 计时器到期就检查一次。
+     */
+    private void awaitRail(PaymentWorkflowInput input, RailProgress progress) {
+        String paymentId = input.getPaymentId();
+        Duration recheck = input.getRailRecheckInterval() != null
+                ? input.getRailRecheckInterval() : DEFAULT_RAIL_RECHECK;
+        int rechecks = 0;
+
+        while (progress != RailProgress.FINISHED) {
+            if (Workflow.await(recheck, () -> !settlements.isEmpty())) {
+                RailSettlement settlement = settlements.poll();
+                progress = railStep(paymentId, "settlement", () -> activities.applySettlement(settlement));
+                continue;
+            }
+            progress = railStep(paymentId, "recheck", () -> activities.recheckRail(paymentId));
+            if (progress != RailProgress.FINISHED && ++rechecks >= RAIL_RECHECKS_PER_RUN && settlements.isEmpty()) {
+                log.info("Payment {} still awaiting its rail after {} rechecks, continuing as new", paymentId, rechecks);
+                Workflow.continueAsNew(input.continueAwaitingRail());
+            }
+        }
+
+        // 订单已经结束后才到的结果: 重复的不产生副作用, 相反的结果由 applySettlement 写入对账备注
+        while (!settlements.isEmpty()) {
+            RailSettlement late = settlements.poll();
+            railStep(paymentId, "late settlement", () -> activities.applySettlement(late));
+        }
+        log.info("Payment {} finished on its external rail", paymentId);
+    }
+
+    /** 外部渠道的每一步都可以安全重复: 重试用尽后当作仍在途, 交给下一次检查 */
+    private RailProgress railStep(String paymentId, String step, Supplier<RailProgress> activity) {
+        try {
+            return activity.get();
+        } catch (ActivityFailure e) {
+            log.warn("Payment {} rail {} failed, the next recheck takes over: {}", paymentId, step, reasonOf(e));
+            return RailProgress.IN_FLIGHT;
         }
     }
 

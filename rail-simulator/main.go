@@ -185,7 +185,7 @@ func runNetwork(ctx context.Context) {
 			continue
 		}
 		// At most once: a crash after this synchronous commit can lose the result.
-		// The payment-service sweeper resubmits any order still awaiting a decision.
+		// The payment workflow resubmits any order still awaiting a decision when its recheck timer fires.
 		if err := reader.CommitMessages(ctx, msg); err != nil {
 			if ctx.Err() == nil {
 				log.Printf("Commit submission: %v, retrying in %s", err, retryDelay)

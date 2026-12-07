@@ -1,6 +1,5 @@
 package com.payflow.payment.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.payflow.payment.audit.AuditService;
 import com.payflow.payment.client.AccountClient;
 import com.payflow.payment.client.LedgerClient;
@@ -11,13 +10,11 @@ import com.payflow.payment.domain.PaymentStatus;
 import com.payflow.payment.exception.PaymentException;
 import com.payflow.payment.mq.PaymentEventProducer;
 import com.payflow.payment.repository.PaymentOrderRepository;
-import com.payflow.payment.routing.Payee;
-import com.payflow.payment.routing.PayeeRepository;
-import com.payflow.payment.routing.Rail;
 import com.payflow.payment.service.PaymentServiceTest.VersionedOrderStore;
 import com.payflow.payment.service.pipeline.PaymentCreationPipeline;
 import com.payflow.payment.workflow.PaymentActivitiesImpl;
 import com.payflow.payment.workflow.PaymentWorkflow;
+import com.payflow.payment.workflow.PaymentWorkflowIds;
 import com.payflow.payment.workflow.PaymentWorkflowImpl;
 import com.payflow.payment.workflow.PaymentWorkflowInput;
 import io.temporal.client.WorkflowOptions;
@@ -32,7 +29,6 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.slf4j.MDC;
 
-import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -53,11 +49,11 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * PaymentWorkflowImpl 的 Saga 路径, 在 Temporal 内存测试服务里端到端运行:
+ * PaymentWorkflowImpl 的 INTERNAL Saga 路径, 在 Temporal 内存测试服务里端到端运行:
  * 真实的 PaymentService.startProcessing 与 PaymentActivitiesImpl, 只 mock 远程客户端。
+ * 外部渠道的路径见 RailWorkflowTest。
  *
- * 放在 service 包里, 以便复用 PaymentServiceTest.VersionedOrderStore 和包级可见的
- * RailSubmissionService / RailAccountLock。
+ * 放在 service 包里, 以便复用 PaymentServiceTest.VersionedOrderStore 和包级可见的 RailAccountLock。
  */
 class PaymentWorkflowTest {
 
@@ -65,7 +61,6 @@ class PaymentWorkflowTest {
     private static final String PAYMENT_ID = "PAY_TEST_1";
     private static final String PAYER = "acc001";
     private static final String PAYEE = "acc002";
-    private static final String EXTERNAL_PAYEE = "PAYEE_CBA_01";
     private static final long AMOUNT = 1_000L;
 
     private VersionedOrderStore store;
@@ -75,7 +70,6 @@ class PaymentWorkflowTest {
     private PaymentEventProducer eventProducer;
     private AuditService auditService;
     private RLock lock;
-    private Payee externalPayee;
     private TestWorkflowEnvironment env;
 
     @BeforeEach
@@ -96,17 +90,10 @@ class PaymentWorkflowTest {
         RedissonClient redisson = mock(RedissonClient.class);
         when(redisson.getLock("account:lock:" + PAYER)).thenReturn(lock);
 
-        externalPayee = new Payee();
-        PayeeRepository payees = mock(PayeeRepository.class);
-        when(payees.findByPayeeId(EXTERNAL_PAYEE)).thenReturn(Optional.of(externalPayee));
         RailAccountLock accountLock = new RailAccountLock(redisson);
-        RailSubmissionService submission = new RailSubmissionService(repository, payees, accountClient,
-                eventProducer, accountLock, new RailReconciliation(repository, auditService, new ObjectMapper()),
-                auditService);
-        PaymentService service = new PaymentService(repository, mock(PaymentCreationPipeline.class), submission,
-                accountLock);
-        PaymentActivitiesImpl activities = new PaymentActivitiesImpl(service, accountClient, ledgerClient,
-                repository, eventProducer, auditService);
+        PaymentService service = new PaymentService(repository, mock(PaymentCreationPipeline.class), accountLock);
+        PaymentActivitiesImpl activities = new PaymentActivitiesImpl(service, mock(RailProcessing.class),
+                accountClient, ledgerClient, repository, eventProducer, auditService);
 
         env = TestWorkflowEnvironment.newInstance(TestEnvironmentOptions.newBuilder()
                 .setWorkflowClientOptions(TemporalConfig.clientOptions())
@@ -273,23 +260,6 @@ class PaymentWorkflowTest {
     }
 
     @Test
-    void externalPaymentIsHandedToItsRailWithoutInternalMoneyCalls() {
-        PaymentOrder order = order(PaymentStatus.PENDING);
-        order.setToAccount(EXTERNAL_PAYEE);
-        order.setRail(Rail.NPP);
-        store.insert(order);
-
-        runWorkflow();
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.SUBMITTED);
-        verify(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
-        verify(eventProducer).sendRailSubmission(any(), eq(externalPayee));
-        verify(accountClient, never()).freezeAmount(anyString(), anyLong());
-        verify(accountClient, never()).transfer(anyString(), anyString(), anyLong());
-        verifyNoInteractions(ledgerClient);
-    }
-
-    @Test
     void traceIdReachesActivities() {
         AtomicReference<String> traceInActivity = new AtomicReference<>();
         doAnswer(inv -> {
@@ -308,7 +278,7 @@ class PaymentWorkflowTest {
     private void runWorkflow() {
         PaymentWorkflow workflow = env.getWorkflowClient().newWorkflowStub(PaymentWorkflow.class,
                 WorkflowOptions.newBuilder()
-                        .setWorkflowId("payment-" + PAYMENT_ID)
+                        .setWorkflowId(PaymentWorkflowIds.of(PAYMENT_ID))
                         .setTaskQueue(TASK_QUEUE)
                         .build());
         workflow.processPayment(new PaymentWorkflowInput(PAYMENT_ID, PAYER, PAYEE, AMOUNT, null));

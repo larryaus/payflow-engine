@@ -25,17 +25,14 @@ public class PaymentService {
 
     private final PaymentOrderRepository paymentOrderRepository;
     private final PaymentCreationPipeline paymentCreationPipeline;
-    private final RailSubmissionService railSubmission;
     private final RailAccountLock accountLock;
 
     public PaymentService(
             PaymentOrderRepository paymentOrderRepository,
             PaymentCreationPipeline paymentCreationPipeline,
-            RailSubmissionService railSubmission,
             RailAccountLock accountLock) {
         this.paymentOrderRepository = paymentOrderRepository;
         this.paymentCreationPipeline = paymentCreationPipeline;
-        this.railSubmission = railSubmission;
         this.accountLock = accountLock;
     }
 
@@ -59,7 +56,7 @@ public class PaymentService {
      * 异步处理的入口 — PaymentWorkflow 的第一个 Activity。
      *
      * 只处理 PENDING 且未标记对账的订单: Activity 重试或重复启动时, 已推进的订单直接跳过,
-     * 避免对 COMPLETED 订单重复扣款。外部渠道交给 RailSubmissionService (它自己加锁并重新读取订单);
+     * 避免对 COMPLETED 订单重复扣款。外部渠道只返回 EXTERNAL, 由工作流调用 RailProcessing 提交并等待结算;
      * 内部转账在账户锁内重新读取 PENDING 并保存 PROCESSING, 由 @Version 仲裁并发认领。
      *
      * Redisson 锁与线程绑定, 无法跨越多个 Activity, 所以这里只保护认领这一步;
@@ -74,7 +71,6 @@ public class PaymentService {
         }
 
         if (order.getRail().isExternal()) {
-            railSubmission.submit(order);
             return ProcessingRoute.EXTERNAL;
         }
 
