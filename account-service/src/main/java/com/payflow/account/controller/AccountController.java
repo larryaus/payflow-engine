@@ -1,6 +1,8 @@
 package com.payflow.account.controller;
 
 import com.payflow.account.domain.Account;
+import com.payflow.account.domain.AccountHold;
+import com.payflow.account.dto.HoldResponse;
 import com.payflow.account.service.AccountService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -27,6 +29,7 @@ public class AccountController {
                     m.put("account_name", a.getAccountName());
                     m.put("available_balance", a.getAvailableBalance());
                     m.put("frozen_balance", a.getFrozenBalance());
+                    m.put("held_balance", a.getHeldBalance());
                     m.put("currency", a.getCurrency());
                     m.put("updated_at", a.getUpdatedAt().toString());
                     return m;
@@ -42,9 +45,36 @@ public class AccountController {
                 "account_id", account.getAccountId(),
                 "available_balance", account.getAvailableBalance(),
                 "frozen_balance", account.getFrozenBalance(),
+                "held_balance", account.getHeldBalance(),
                 "currency", account.getCurrency(),
                 "updated_at", account.getUpdatedAt().toString()
         ));
+    }
+
+    @GetMapping("/holds/{ref}")
+    public HoldResponse getHold(@PathVariable String ref) {
+        AccountHold hold = accountService.getHold(ref);
+        return new HoldResponse(ref, hold.getAccountId(), hold.getAmount(), hold.getStatus(), hold.getCapturedTo());
+    }
+
+    @PostMapping("/holds")
+    public ResponseEntity<Void> createHold(@RequestParam("reference_id") String referenceId,
+                                           @RequestParam("account_id") String accountId,
+                                           @RequestParam("amount") Long amount) {
+        accountService.createHold(referenceId, accountId, amount);
+        return ResponseEntity.ok().build();
+    }
+
+    @PostMapping("/holds/{ref}/capture")
+    public ResponseEntity<Void> captureHold(@PathVariable String ref, @RequestParam("to_account") String toAccount) {
+        accountService.captureHold(ref, toAccount);
+        return ResponseEntity.ok().build();
+    }
+
+    @PostMapping("/holds/{ref}/release")
+    public ResponseEntity<Void> releaseHold(@PathVariable String ref, @RequestParam("account_id") String accountId) {
+        accountService.releaseHold(ref, accountId);
+        return ResponseEntity.ok().build();
     }
 
     @PostMapping("/freeze")

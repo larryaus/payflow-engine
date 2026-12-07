@@ -95,6 +95,8 @@ function PaymentListPage() {
             onChange={(v) => setStatusFilter(v)}
             options={[
               { value: 'PENDING', label: '待处理' },
+              { value: 'SUBMITTED', label: '已提交渠道' },
+              { value: 'CANCELLING', label: '取消中' },
               { value: 'PROCESSING', label: '处理中' },
               { value: 'COMPLETED', label: '已完成' },
               { value: 'FAILED', label: '失败' },

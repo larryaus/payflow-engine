@@ -1,6 +1,7 @@
 package com.payflow.ledger.service;
 
 import com.payflow.ledger.domain.LedgerEntry;
+import com.payflow.ledger.exception.LedgerConflictException;
 import com.payflow.ledger.repository.LedgerEntryRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,31 +25,27 @@ public class LedgerService {
     @Transactional
     public LedgerEntry createEntry(String referenceId, String debitAccount,
                                     String creditAccount, Long amount) {
-        validate(debitAccount, creditAccount, amount);
-        LedgerEntry entry = new LedgerEntry();
-        entry.setEntryId("LED_" + UUID.randomUUID().toString().substring(0, 12));
-        entry.setPaymentId(referenceId);
-        entry.setDebitAccount(debitAccount);
-        entry.setCreditAccount(creditAccount);
-        entry.setAmount(amount);
-        entry.setEntryType("PAYMENT");
-        entry.setStatus("COMPLETED");
-        return repository.save(entry);
+        return post(referenceId, "PAYMENT", debitAccount, creditAccount, amount);
     }
 
     @Transactional
     public LedgerEntry reverseEntry(String originalReferenceId, String debitAccount,
                                      String creditAccount, Long amount) {
+        return post("REVERSAL_" + originalReferenceId, "REVERSAL", creditAccount, debitAccount, amount);
+    }
+
+    private LedgerEntry post(String referenceId, String entryType, String debitAccount,
+                             String creditAccount, Long amount) {
         validate(debitAccount, creditAccount, amount);
-        LedgerEntry reversal = new LedgerEntry();
-        reversal.setEntryId("LED_REV_" + UUID.randomUUID().toString().substring(0, 12));
-        reversal.setPaymentId("REVERSAL_" + originalReferenceId);
-        reversal.setDebitAccount(creditAccount);
-        reversal.setCreditAccount(debitAccount);
-        reversal.setAmount(amount);
-        reversal.setEntryType("REVERSAL");
-        reversal.setStatus("COMPLETED");
-        return repository.save(reversal);
+        String prefix = entryType.equals("REVERSAL") ? "LED_REV_" : "LED_";
+        String entryId = prefix + UUID.randomUUID().toString().substring(0, 12);
+        repository.insertIfAbsent(entryId, referenceId, debitAccount, creditAccount, amount, entryType);
+        LedgerEntry stored = repository.findByPaymentIdAndEntryType(referenceId, entryType).orElseThrow();
+        if (!debitAccount.equals(stored.getDebitAccount()) || !creditAccount.equals(stored.getCreditAccount())
+                || !amount.equals(stored.getAmount())) {
+            throw new LedgerConflictException(referenceId);
+        }
+        return stored;
     }
 
     public List<LedgerEntry> getEntriesByPaymentId(String paymentId) {

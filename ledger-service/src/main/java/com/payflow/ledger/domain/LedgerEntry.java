@@ -27,7 +27,7 @@ public class LedgerEntry {
     private Long amount;
 
     @Column(nullable = false)
-    private String currency = "CNY";
+    private String currency = "AUD";
 
     @Column(name = "entry_type", nullable = false)
     private String entryType;

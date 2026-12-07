@@ -24,8 +24,11 @@ public class Account {
     @Column(name = "frozen_balance", nullable = false)
     private Long frozenBalance = 0L;
 
+    @Column(name = "held_balance", nullable = false)
+    private Long heldBalance = 0L;
+
     @Column(nullable = false)
-    private String currency = "CNY";
+    private String currency = "AUD";
 
     @Column(nullable = false)
     private String status = "ACTIVE";
@@ -47,6 +50,7 @@ public class Account {
     public void setAccountName(String accountName) { this.accountName = accountName; }
     public Long getAvailableBalance() { return availableBalance; }
     public Long getFrozenBalance() { return frozenBalance; }
+    public Long getHeldBalance() { return heldBalance; }
     public String getCurrency() { return currency; }
     public String getStatus() { return status; }
     public Instant getUpdatedAt() { return updatedAt; }
@@ -65,7 +69,7 @@ public class Account {
     /** 解冻金额: 从冻结余额转回可用余额 */
     public void unfreeze(Long amount) {
         requirePositive(amount);
-        if (frozenBalance < amount) {
+        if (frozenBalance - heldBalance < amount) {
             throw new IllegalStateException("Insufficient frozen balance for unfreeze");
         }
         this.frozenBalance -= amount;
@@ -76,11 +80,32 @@ public class Account {
     /** 扣款: 从冻结余额中扣除(已冻结的资金) */
     public void debit(Long amount) {
         requirePositive(amount);
-        if (frozenBalance < amount) {
+        if (frozenBalance - heldBalance < amount) {
             throw new IllegalStateException("Insufficient frozen balance for debit");
         }
         this.frozenBalance -= amount;
         this.updatedAt = Instant.now();
+    }
+
+    /** 按支付单冻结的资金只能通过对应的 hold 释放或结算 */
+    public void hold(Long amount) {
+        freeze(amount);
+        heldBalance += amount;
+    }
+
+    public void captureHold(Long amount) {
+        requirePositive(amount);
+        if (heldBalance < amount) {
+            throw new IllegalStateException("Insufficient held balance for capture");
+        }
+        heldBalance -= amount;
+        frozenBalance -= amount;
+        updatedAt = Instant.now();
+    }
+
+    public void releaseHold(Long amount) {
+        captureHold(amount);
+        availableBalance += amount;
     }
 
     /** 入账: 增加可用余额 */

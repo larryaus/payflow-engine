@@ -37,11 +37,13 @@ public class OrderPersistStep implements PaymentCreationStep {
         order.setFromAccount(req.from_account());
         order.setToAccount(req.to_account());
         order.setAmount(req.amount());
-        order.setCurrency(req.currency() != null ? req.currency() : "CNY");
+        order.setCurrency(req.currency() != null ? req.currency() : RequestValidationStep.SUPPORTED_CURRENCY);
         order.setPaymentMethod(req.payment_method());
         order.setMemo(req.memo());
         order.setCallbackUrl(req.callback_url());
-        paymentOrderRepository.save(order);
+        order.setRail(ctx.getRoutingDecision().rail());
+        order.setRoutingReason(ctx.getRoutingDecision().reason());
+        order = paymentOrderRepository.save(order);
 
         // 订单已持久化，回写 paymentId 解除重复请求的轮询等待
         idempotencyFilter.markCompleted(ctx.getIdempotencyKey(), order.getPaymentId());

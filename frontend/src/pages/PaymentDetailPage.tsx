@@ -62,7 +62,9 @@ function PaymentDetailPage() {
     refunds
       .filter((r) => r.status === 'PROCESSING' || r.status === 'COMPLETED')
       .reduce((sum, r) => sum + r.amount, 0);
-  const currentStep = statusSteps.indexOf(order.status);
+  const currentStep = statusSteps.indexOf(
+    order.status === 'SUBMITTED' || order.status === 'CANCELLING' ? 'PROCESSING' : order.status,
+  );
   const isFailed = order.status === 'FAILED' || order.status === 'REJECTED';
 
   return (
@@ -84,7 +86,7 @@ function PaymentDetailPage() {
       <Card
         title="支付详情"
         extra={
-          order.status === 'COMPLETED' && refundable > 0 && (
+          order.rail === 'INTERNAL' && order.status === 'COMPLETED' && refundable > 0 && (
             <Button danger onClick={() => setRefundVisible(true)}>
               发起退款
             </Button>
@@ -122,7 +124,7 @@ function PaymentDetailPage() {
               {
                 title: '金额',
                 dataIndex: 'amount',
-                render: (v: number) => `${formatAmount(v)} CNY`,
+                render: (v: number) => `${formatAmount(v)} ${order.currency}`,
               },
               {
                 title: '状态',
@@ -158,7 +160,7 @@ function PaymentDetailPage() {
         cancelText="取消"
       >
         <div style={{ marginBottom: 16 }}>
-          <label>退款金额 (元，最多 {formatAmount(refundable)})</label>
+          <label>退款金额 (澳元，最多 {formatAmount(refundable)})</label>
           <InputNumber
             style={{ width: '100%', marginTop: 8 }}
             min={0.01}

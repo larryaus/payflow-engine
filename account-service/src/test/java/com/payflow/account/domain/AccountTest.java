@@ -80,12 +80,54 @@ class AccountTest {
         assertBalances(account, 500, 100);
     }
 
+    @Test
+    void legacyOperationsOnlyConsumeUnownedFrozenBalance() {
+        Account account = accountWith(1_000, 200);
+        account.hold(300L);
+        assertBalances(account, 700, 500);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        account.debit(100L);
+        assertBalances(account, 700, 400);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        account.unfreeze(100L);
+        assertBalances(account, 800, 300);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        assertThatThrownBy(() -> account.debit(1L)).isInstanceOf(IllegalStateException.class);
+        assertBalances(account, 800, 300);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        assertThatThrownBy(() -> account.unfreeze(1L)).isInstanceOf(IllegalStateException.class);
+        assertBalances(account, 800, 300);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+    }
+
+    @Test
+    void keyedOperationsCannotConsumeLegacyFrozenFunds() {
+        Account account = accountWith(1_000, 200);
+        account.hold(300L);
+        assertBalances(account, 700, 500);
+        assertThatThrownBy(() -> account.captureHold(301L)).isInstanceOf(IllegalStateException.class);
+        assertBalances(account, 700, 500);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        assertThatThrownBy(() -> account.releaseHold(301L)).isInstanceOf(IllegalStateException.class);
+        assertBalances(account, 700, 500);
+        assertThat(account.getHeldBalance()).isEqualTo(300);
+        account.captureHold(100L);
+        assertBalances(account, 700, 400);
+        assertThat(account.getHeldBalance()).isEqualTo(200);
+        account.releaseHold(200L);
+        assertBalances(account, 900, 200);
+        assertThat(account.getHeldBalance()).isZero();
+    }
+
     static Stream<Arguments> nonPositiveAmounts() {
         BiConsumer<Account, Long> freeze = Account::freeze;
         BiConsumer<Account, Long> unfreeze = Account::unfreeze;
         BiConsumer<Account, Long> debit = Account::debit;
         BiConsumer<Account, Long> credit = Account::credit;
-        return Stream.of(freeze, unfreeze, debit, credit)
+        BiConsumer<Account, Long> hold = Account::hold;
+        BiConsumer<Account, Long> capture = Account::captureHold;
+        BiConsumer<Account, Long> release = Account::releaseHold;
+        return Stream.of(freeze, unfreeze, debit, credit, hold, capture, release)
                 .flatMap(op -> Stream.of(0L, -1L, -300_000L, null)
                         .map(amount -> Arguments.of(op, amount)));
     }
