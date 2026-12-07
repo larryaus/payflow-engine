@@ -5,15 +5,16 @@ import com.payflow.payment.service.pipeline.PaymentCreationContext;
 import com.payflow.payment.service.pipeline.PaymentCreationStep;
 import com.payflow.payment.workflow.PaymentWorkflow;
 import com.payflow.payment.workflow.PaymentWorkflowInput;
+import io.temporal.api.enums.v1.WorkflowIdReusePolicy;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowOptions;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * Step 4: 启动 Temporal Workflow
- * 异步执行 冻结 → 记账 → 转账 → 通知，失败时由 Saga 逆序补偿
- * Workflow ID 固定为 payment-{paymentId}，保证同一订单只启动一次
+ * Step 6: 启动 Temporal Workflow
+ * INTERNAL: 冻结 → 记账 → 转账 → 通知，转账前失败由 Saga 逆序补偿；外部渠道交给 RailSubmissionService
+ * Workflow ID 固定为 payment-{paymentId}，且拒绝复用，保证同一订单只启动一次
  */
 @Component
 public class WorkflowStartStep implements PaymentCreationStep {
@@ -39,6 +40,7 @@ public class WorkflowStartStep implements PaymentCreationStep {
         );
         WorkflowOptions options = WorkflowOptions.newBuilder()
                 .setWorkflowId("payment-" + order.getPaymentId())
+                .setWorkflowIdReusePolicy(WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE)
                 .setTaskQueue(taskQueue)
                 .build();
         PaymentWorkflow workflow = workflowClient.newWorkflowStub(PaymentWorkflow.class, options);

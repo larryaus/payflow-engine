@@ -2,6 +2,8 @@
 
 ## 1. System Architecture Overview
 
+PayFlow routes AUD payments between local accounts and four simulated Australian and international payment rails. An external payee receives a network decision asynchronously. The corresponding settlement account records the funds that leave the bank.
+
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                              Client (Browser)                               │
@@ -43,16 +45,18 @@
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                         Temporal Server (port 7233)                         │
 │  Workflow: PaymentWorkflow  |  Task Queue: payment-workflow-queue           │
-│  Activities: freeze → ledger → transfer → complete / Saga compensation      │
+│  INTERNAL: freeze → ledger → transfer → complete (Saga before transfer)     │
+│  External rails: hold → rail.submission (RailSubmissionService)             │
 └──────────────────────────────┬──────────────────────────────────────────────┘
                                │ workflow activities (sync Feign)
          ┌─────────────────────┼─────────────────────┐
          ▼                     ▼                      ▼
 ┌────────────────────┐  ┌────────────────────┐  ┌──────────────────────────────┐
-│  Account Service   │  │  Ledger Service    │  │  Kafka (notifications)       │
+│  Account Service   │  │  Ledger Service    │  │  Kafka                       │
 │  freeze / transfer │  │  double-entry      │  │  payment.completed           │
-│  + reverse         │  │  + reversal        │  │  payment.failed              │
+│  + holds           │  │  + reversal        │  │  payment.failed              │
 │                    │  │                    │  │  notification.send           │
+│                    │  │                    │  │  rail.submission / .settlement│
 └────────────────────┘  └────────────────────┘  └──────────────────────────────┘
 
 ┌────────────────────┐  ┌────────────────────┐
@@ -76,11 +80,12 @@
 | `frontend` | Frontend SPA + Nginx reverse proxy | React + TypeScript + Ant Design + Nginx | 3000 |
 | `gateway-service` | API gateway (routing, JWT auth, rate limiting, distributed tracing) | Java 21 + Spring Cloud Gateway | 8080 |
 | `payment-service` | Core payment flow (create, query, refund) | Java 21 + Spring Boot 3 | 8081 |
-| `account-service` | Account management, balance queries, freeze/unfreeze, transfers | Java 21 + Spring Boot 3 | 8082 |
+| `account-service` | Account management, balances, payment-owned holds, freeze/unfreeze, transfers | Java 21 + Spring Boot 3 | 8082 |
 | `ledger-service` | Double-entry bookkeeping, ledger entry management | Java 21 + Spring Boot 3 | 8083 |
 | `risk-service` | Risk rule engine, blacklist, amount limits | Python 3.12 + FastAPI | 8084 |
 | `notification-service` | Webhook callback notifications | Go 1.22 | 8085 |
-| `temporal` | Workflow orchestration engine (payment Saga) | Temporal 1.24 | 7233 |
+| `rail-simulator` | Simulated NPP, BECS, RITS and SWIFT network | Go 1.22 + Kafka | 8086 |
+| `temporal` | Workflow orchestration engine (payment processing) | Temporal 1.24 | 7233 |
 | `temporal-ui` | Temporal web console | Temporal UI 2.26 | 8088 |
 
 ---
@@ -96,10 +101,10 @@ Idempotency-Key: {client-generated-uuid}
 
 Request:
 {
-  "from_account": "ACC_001",
-  "to_account": "ACC_002",
-  "amount": 10000,           // Unit: cents, avoids floating-point precision issues
-  "currency": "CNY",
+  "from_account": "acc001",
+  "to_account": "acc002",
+  "amount": 10000,           // Unit: cents, avoids floating-point precision issues; must be > 0
+  "currency": "AUD",         // Optional, defaults to AUD; other currencies are rejected (balances are AUD-only)
   "payment_method": "BANK_TRANSFER",
   "memo": "Payment for goods",
   "callback_url": "https://merchant.com/webhook/payment"
@@ -109,9 +114,13 @@ Response 201 Created:
 {
   "payment_id": "PAY_20260322_abcdef",
   "status": "PENDING",
+  "rail": "INTERNAL",
+  "routing_reason": "Payee account is held at this bank",
   "created_at": "2026-03-22T10:00:00Z"
 }
 ```
+
+`RequestValidationStep` runs before the idempotency key is reserved and returns **400** (`INVALID_AMOUNT` / `INVALID_REQUEST`) for a non-positive amount, a currency other than AUD, `from_account == to_account`, missing required fields, or values longer than their columns. Both account fields reserve the `SETTLE_` prefix. An external payee cannot be the payer.
 
 ### 3.2 Get Payment Status
 
@@ -121,13 +130,18 @@ GET /api/v1/payments/{payment_id}
 Response 200:
 {
   "payment_id": "PAY_20260322_abcdef",
-  "status": "COMPLETED",        // PENDING | PROCESSING | COMPLETED | FAILED | REFUNDED
-  "from_account": "ACC_001",
-  "to_account": "ACC_002",
+  "status": "COMPLETED",        // See the state machine in §4.1
+  "from_account": "acc001",
+  "to_account": "acc002",
   "amount": 10000,
-  "currency": "CNY",
+  "currency": "AUD",
   "created_at": "2026-03-22T10:00:00Z",
-  "completed_at": "2026-03-22T10:00:03Z"
+  "rail": "INTERNAL",
+  "routing_reason": "Payee account is held at this bank",
+  "rail_reference": null,
+  "rail_result": null,
+  "rail_result_reason": null,
+  "reconcile_note": null
 }
 ```
 
@@ -139,7 +153,7 @@ Idempotency-Key: {uuid}
 
 Request:
 {
-  "amount": 5000,              // Partial refunds are supported
+  "amount": 5000,              // Must be > 0; partial refunds are supported
   "reason": "Goods returned"
 }
 
@@ -147,10 +161,12 @@ Response 201 Created:
 {
   "refund_id": "REF_20260322_xyz",
   "payment_id": "PAY_20260322_abcdef",
-  "status": "PROCESSING",
+  "status": "COMPLETED",       // COMPLETED | FAILED (the refund runs synchronously)
   "amount": 5000
 }
 ```
+
+Refunds require a completed INTERNAL transfer. An external payment returns HTTP 400 with `INVALID_STATUS` before reservation. The sum of `PROCESSING` and `COMPLETED` refunds can never exceed the payment amount (**400** `INVALID_AMOUNT` otherwise). When completed refunds add up to the full amount, the payment moves to `REFUNDED`.
 
 ### 3.4 List Refunds
 
@@ -179,11 +195,12 @@ GET /api/v1/accounts
 Response 200:
 [
   {
-    "account_id": "ACC_001",
+    "account_id": "acc001",
     "account_name": "Test Account 1",
     "available_balance": 500000,
     "frozen_balance": 0,
-    "currency": "CNY",
+    "held_balance": 0,
+    "currency": "AUD",
     "updated_at": "2026-03-22T10:00:00Z"
   }
 ]
@@ -196,10 +213,11 @@ GET /api/v1/accounts/{account_id}/balance
 
 Response 200:
 {
-  "account_id": "ACC_001",
+  "account_id": "acc001",
   "available_balance": 500000,   // Available balance (cents)
-  "frozen_balance": 10000,       // Frozen balance (cents)
-  "currency": "CNY",
+  "frozen_balance": 10000,       // Includes payment-owned holds
+  "held_balance": 7500,          // Leaves 2500 cents for unkeyed transfer or unfreeze
+  "currency": "AUD",
   "updated_at": "2026-03-22T10:00:00Z"
 }
 ```
@@ -240,7 +258,28 @@ GET /actuator/env         # Environment variables
 
 ## 4. Payment Flow
 
-Fulfillment is orchestrated by a **Temporal workflow** (replacing the earlier Kafka choreography). The synchronous request ends once risk passes and the workflow is started; Temporal then drives every downstream step as an activity.
+Async processing is orchestrated by a **Temporal workflow** (replacing the earlier Kafka `payment.created` choreography). The synchronous request ends once risk passes and the workflow is started; the workflow then hands external rails to `RailSubmissionService` and drives every INTERNAL step as an activity.
+
+The router evaluates these rules in order before reserving the idempotency key. Creation and status responses include the selected rail and the routing reason.
+
+| First matching rule | Rail | Destination for settled funds |
+|---|---|---|
+| Recipient absent from the external payee directory | INTERNAL | Recipient account |
+| Payee country outside AU, including batch requests | SWIFT | `SETTLE_SWIFT` (nostro) |
+| Domestic payee and `payment_method` equals `BATCH`, ignoring case | BECS | `SETTLE_BECS` |
+| Domestic amount at or above AUD 100,000.00 by default | RITS | `SETTLE_RITS` (RBA ESA) |
+| Other domestic payee | NPP | `SETTLE_NPP` (RBA FSS) |
+
+`payflow.rails.high-value-threshold-cents` sets the inclusive RITS threshold in cents. Payee lookup errors stop creation. SWIFT payments settle in AUD.
+
+| Seeded payee | Bank | Routing details |
+|---|---|---|
+| `PAYEE_CBA_01` · Jane Citizen | Commonwealth Bank | BSB 062-000, account 12345678 |
+| `PAYEE_WBC_01` · Acme Pty Ltd | Westpac | BSB 032-000, account 87654321 |
+| `PAYEE_CBA_CLOSED` · Closed Account Pty Ltd | Commonwealth Bank | BSB 062-001, account 11110999, rejected with AC04 |
+| `PAYEE_HSBC_HK` · Wong Trading Ltd | HSBC Hong Kong | BIC HSBCHKHH, account 400123456789 |
+
+The following sequence shows an INTERNAL transfer.
 
 ```
 Client         Nginx          GatewaySvc     PaymentSvc     RiskSvc        Temporal       AccountSvc     LedgerSvc      Kafka          NotifySvc
@@ -270,7 +309,7 @@ Client         Nginx          GatewaySvc     PaymentSvc     RiskSvc        Tempo
   │<───────────────────────────────────────────│              │              │              │              │              │              │
   │              │              │              │              │              │              │              │              │              │
   │              │              │              │              │              │ (async, Temporal activities)│              │              │
-  │              │              │              │ 3.markProcessing (PROCESSING)              │              │              │              │
+  │              │              │              │ 3.startProcessing (PROCESSING)             │              │              │              │
   │              │              │              │<────────────────────────────│              │              │              │              │
   │              │              │              │              │              │ 4.freezeAmount              │              │              │
   │              │              │              │              │              │─────────────>│              │              │              │
@@ -286,48 +325,46 @@ Client         Nginx          GatewaySvc     PaymentSvc     RiskSvc        Tempo
   │              │              │              │              │              │              │              │              │              │ 9.Webhook ──> callback
 ```
 
-**Failure compensation (Saga):** `PaymentWorkflowImpl` uses Temporal's `Saga` class. Each forward step registers its exact inverse right after it succeeds, and on any failure in steps 3–7 (after Temporal retries are exhausted) the registered compensations run strictly in reverse order:
+**Dispatch and dedupe:** the first activity, `startProcessing`, re-reads the order and does nothing unless it is still `PENDING` with no `reconcile_note` (an activity retry or a restart can never re-run a completed payment). External rails are handed to `RailSubmissionService` (section 4.2). An INTERNAL order is claimed under the payer's Redisson lock (`account:lock:{accountId}`): re-read `PENDING`, save `PROCESSING`, and `@Version` arbitrates concurrent claims. The lock is thread-bound, so it covers the claim only, not the later activities.
 
-| Forward step | Compensation |
-|---|---|
-| `freezeAmount` (available → frozen) | `unfreezeAmount` (frozen → available) |
-| `createLedgerEntry` | `reverseLedgerEntry` — appends a `REVERSAL` entry with debit/credit swapped (ledger rows are never deleted) |
-| `transfer` (payer frozen → payee available) | `reverseTransfer` (payee available → payer frozen) |
+**Failure handling splits on whether the transfer has happened** (`PaymentWorkflowImpl`, Temporal `Saga` class):
+- **Failure before the transfer**: the registered compensations run in reverse — `reverseLedgerEntry` (if the entry was created), then `unfreezeAmount` (if frozen). Each compensation catches, logs and audits its own failure, so the next one still runs. Then `markFailed` → publish `payment.failed`.
+- **Failure after the transfer** (`markCompleted` or the `payment.completed` publish still failing after retries): the money has already moved, so **compensation is strictly forbidden** — `transfer` registers no compensation. `markReconcileRequired` audits `RECONCILE_REQUIRED` and makes a best-effort attempt to correct the order to `COMPLETED`; anything left over is handled by the reconciliation job.
 
-So a failure after the transfer runs `reverseTransfer → reverseLedgerEntry → unfreezeAmount`, then `markFailed` → publish `payment.failed`. Because `reverseTransfer` puts the funds back into the payer's *frozen* balance, the following `unfreezeAmount` always releases exactly this payment's funds.
+**Retries:** `freezeAmount`, `transfer` and `unfreezeAmount` are not idempotent, so they run once. Status, notification and ledger activities (ledger postings are idempotent on `(payment_id, entry_type)`) retry up to 3 times. The status activities (`markCompleted` / `markFailed`) are no-ops when the order already has the target status.
 
-**No compensation after completion:** once `markCompleted` succeeds the payment is final. `sendCompletedNotification` runs outside the Saga, so a Kafka publish failure never reverses a completed payment.
+**At-most-once start:** the workflow ID is `payment-{paymentId}` with a `REJECT_DUPLICATE` reuse policy, and a duplicate request short-circuits in `IdempotencyStep` before the workflow is started.
 
-**At-most-once execution:** the workflow ID is `payment-{paymentId}`, and a duplicate request short-circuits in `IdempotencyStep` before the workflow is started. Activities are retried at-least-once, so the status activities (`markProcessing` / `markCompleted` / `markFailed`) are no-ops when the order is already in the target status.
+**Account lock busy:** if the payer's lock cannot be acquired within 5s, nothing has been frozen yet, so the order goes straight from `PENDING` to `FAILED` and `payment.failed` is published.
+
+**Refund flow (synchronous, `RefundService`):** the per-payment lock `refund:lock:{paymentId}` is held from validation until the final state is committed, so refunds of one payment run one at a time.
+1. **Reserve** (local transaction): check the payment is `COMPLETED` and the amount fits the refundable balance, insert the refund as `PROCESSING`, commit.
+2. **Saga** (no DB transaction open): `freeze(payee) → ledger entry → transfer(payee → payer)`, the same order as a payment, so money moves last. A failure before the transfer completes reverses the ledger entry (if created) and unfreezes (if frozen).
+3. **Finish** (local transaction): mark the refund `COMPLETED` / `FAILED`; if completed refunds now equal the payment amount, move the payment to `REFUNDED`.
+
+The refund's `Idempotency-Key` is released if the request fails before step 1 commits, so the client can retry with the same key.
 
 ### 4.1 Payment State Machine
 
-```
-                ┌──────────┐
-                │ CREATED  │
-                └────┬─────┘
-                     │ risk check passed
-                     ▼
-                ┌──────────┐  risk rejected (sync)  ┌──────────┐
-                │ PENDING  │───────────────────────>│ REJECTED │
-                └────┬─────┘                        └──────────┘
-      (CREATED can also → REJECTED)
-                     │ triggered by Kafka consumer
-                     ▼
-                ┌──────────────┐
-                │ PROCESSING   │
-                └────┬────┬────┘
-  transfer succeeded │    │ transfer failed (+ Saga compensation)
-                     ▼    ▼
-            ┌───────────┐ ┌──────────┐
-            │ COMPLETED │ │  FAILED  │
-            └─────┬─────┘ └──────────┘
-                  │ refund initiated
-                  ▼
-            ┌───────────┐
-            │ REFUNDED  │ (full/partial, RefundStatus: PROCESSING→COMPLETED/FAILED)
-            └───────────┘
-```
+| Current status | Allowed next status |
+|---|---|
+| CREATED | PENDING, REJECTED |
+| PENDING | PROCESSING, REJECTED, FAILED |
+| PROCESSING | COMPLETED, FAILED, SUBMITTED, CANCELLING |
+| SUBMITTED | COMPLETED, FAILED |
+| CANCELLING | FAILED |
+| COMPLETED | REFUNDED when internal refunds reach the full amount |
+| FAILED, REJECTED, REFUNDED | Terminal |
+
+### 4.2 External submission and settlement
+
+The worker takes the payer lock, re-reads PENDING, saves PROCESSING and places a hold keyed by the payment ID. The versioned transition from PROCESSING has one winner. A worker that saves SUBMITTED can publish `rail.submission`. A worker that saves CANCELLING can release the hold and finish FAILED. A release that arrives before hold creation records a tombstone and prevents a late hold. Legacy transfers and unfreezes can consume only `frozen_balance - held_balance`.
+
+On startup the simulator creates `rail.submission` and `rail.settlement` (1 partition each, like payment-service's topic beans) if they are missing and waits until both report a partition before it joins its consumer group; a group formed before the topic exists would be assigned no partitions. The simulator commits each submission offset **before** scheduling the result. A crash can lose an in-flight decision. NPP, RITS and SWIFT normally respond after 2, 5 and 20 seconds respectively. BECS releases its queue every 60 seconds. The simulator accepts Go durations through `NPP_LATENCY`, `RITS_LATENCY`, `SWIFT_LATENCY` and `BECS_BATCH_INTERVAL`. Account numbers ending in 999 receive `AC04 Closed account number`. A replay produces the same decision and `<RAIL>-<payment_id>` reference. The `decided_at` timestamp records the emission time and can change.
+
+On `rail.settlement`, payment-service claims the result on the order before moving money. SETTLED posts the payer-to-settlement ledger entry, captures the hold and completes the order. REJECTED releases the hold and fails the order. Each hold operation is idempotent on payment ID. Ledger postings and reversals enforce uniqueness on `(payment_id, entry_type)` and compare the stored accounts and amount on replay.
+
+Every 30 seconds the sweeper locks and re-reads external orders older than `PAYFLOW_RAILS_RESUBMIT_AFTER` (default `PT2M`). It republishes an unclaimed submission, finishes a claimed result locally, or completes pre-submission cancellation. A rail or result mismatch or a business conflict stores a `reconcile_note` for manual review. Automatic recovery skips that order. A transient settlement failure (busy payer lock, 409 `CONCURRENT_MODIFICATION`, an unavailable service) is retried by the listener's shared `DefaultErrorHandler`: 3 retries, 1 second apart. After that the message goes to `rail.settlement.DLT`, even a valid one, just like a malformed message. Recovery then falls to the sweeper: once the order is older than the stale age, it resumes a claimed result or republishes an unclaimed submission.
 
 ---
 
@@ -391,6 +428,8 @@ spring:
             key-resolver: "#{@ipKeyResolver}"         # Rate limit by client IP
 ```
 
+**Only read endpoints of internal services are routed.** The `account-service`, `ledger-service` and `notification-service` routes carry a `Method=GET,HEAD` predicate, so `freeze` / `unfreeze` / `transfer`, ledger entry creation/reversal and the webhook trigger are rejected with 404 through the gateway. This also covers POSTs to `/api/v1/accounts/holds`, `/holds/{ref}/capture` and `/holds/{ref}/release` under the accounts prefix. Compose publishes account-service on port 8082 for local development, including its write endpoints.
+
 - **replenishRate=10**: at most 10 requests per second per client IP
 - **burstCapacity=20**: allows an instantaneous burst of 20 requests; anything beyond returns 429
 - **ipKeyResolver**: resolves the client IP from `X-Forwarded-For` → `X-Real-IP` → remote address
@@ -418,21 +457,25 @@ Hot account handling:
 ### 5.5 Async + Temporal Workflow Orchestration
 
 ```
-Sync path (user waits):   idempotency → persist order → risk check → start Temporal workflow → return 201
-Async path (Temporal):    markProcessing → freezeAmount → createLedgerEntry
-                          → transfer → markCompleted → sendCompletedNotification
-Saga compensation:        reverseTransfer → reverseLedgerEntry → unfreezeAmount
-                          → markFailed → sendFailedNotification
+Sync: validate → route → reserve key → persist → risk check → start Temporal workflow → return 201
+Internal async (Temporal): startProcessing → freezeAmount → createLedgerEntry → transfer
+                           → markCompleted → sendCompletedNotification
+Saga (pre-transfer only):  reverseLedgerEntry → unfreezeAmount → markFailed → sendFailedNotification
+Post-transfer failure:     markReconcileRequired (RECONCILE_REQUIRED, best-effort COMPLETED) — never compensate
+External async: hold → submit → await network decision → settle or release → notify
 
 Temporal workflow configuration:
 ├── Task queue:        payment-workflow-queue
-├── Workflow ID:       payment-{paymentId}  (deterministic, at-most-once start)
-├── Activity retries:  maximumAttempts=3, startToCloseTimeout=30s
-└── Saga:              sequential compensation of every step that succeeded
+├── Workflow ID:       payment-{paymentId}  (REJECT_DUPLICATE reuse policy)
+├── Activity retries:  freeze / transfer / unfreeze run once (not idempotent);
+│                      status, ledger and notification activities retry ≤3×; startToCloseTimeout=30s
+└── Saga:              sequential, continueWithError; only steps before the transfer register compensation
 
-Kafka topic design (notifications only):
-├── payment.completed   (Producer: payment-service workflow activity)
-├── payment.failed      (Producer: payment-service workflow activity)
+Kafka topic design:
+├── payment.completed   (Producer: payment-service workflow activity / rail settlement)
+├── payment.failed      (Producer: payment-service workflow activity / rail settlement)
+├── rail.submission     (payment-service → rail-simulator, keyed by payment_id)
+├── rail.settlement     (rail-simulator → payment-service, keyed by payment_id)
 └── notification.send   (Consumer: notification-service)
 
 Note: ledger.entry and risk.alert do not exist in the code.
@@ -480,7 +523,8 @@ static void rethrowIfClientError(Throwable cause) {
 | Gateway | `TraceIdFilter` generates a UUID (if the inbound request has no `X-Trace-Id`) |
 | Java services | `TraceFilter` (servlet, `HIGHEST_PRECEDENCE`) writes to SLF4J MDC; `logback-spring.xml` renders `[traceId=...]` |
 | Java Feign outbound | `FeignTraceInterceptor` automatically copies it from MDC to the header |
-| Kafka | `PaymentEventProducer` writes it to the message header; the Go consumer reads it back |
+| Temporal | `TraceContextPropagator` carries MDC `traceId` from `WorkflowStartStep` into the workflow and every activity |
+| Kafka | `PaymentEventProducer` writes it to the message header; `RailSettlementConsumer` / Go consumer read it back |
 | Python (risk) | FastAPI `trace_middleware` propagates it and attaches it to logs |
 | Go (notification) | `extractTraceId(headers)` parses it from the Kafka header |
 
@@ -499,8 +543,14 @@ CREATE TABLE payment_order (
     from_account    VARCHAR(32)  NOT NULL,
     to_account      VARCHAR(32)  NOT NULL,
     amount          BIGINT       NOT NULL,            -- Amount (cents)
-    currency        VARCHAR(3)   NOT NULL DEFAULT 'CNY',
+    currency        VARCHAR(3)   NOT NULL DEFAULT 'AUD',
     status          VARCHAR(16)  NOT NULL DEFAULT 'CREATED',
+    rail            VARCHAR(16)  NOT NULL DEFAULT 'INTERNAL',
+    routing_reason  VARCHAR(255),
+    rail_reference  VARCHAR(64),
+    rail_result     VARCHAR(16),
+    rail_result_reason VARCHAR(256),
+    reconcile_note  VARCHAR(512),
     payment_method  VARCHAR(32)  NOT NULL,
     memo            VARCHAR(256),
     callback_url    VARCHAR(512),
@@ -518,8 +568,9 @@ CREATE TABLE account (
     account_id        VARCHAR(32)  NOT NULL UNIQUE,
     account_name      VARCHAR(128) NOT NULL,
     available_balance BIGINT       NOT NULL DEFAULT 0,  -- Available balance (cents)
+    held_balance      BIGINT       NOT NULL DEFAULT 0,  -- Included in frozen balance
     frozen_balance    BIGINT       NOT NULL DEFAULT 0,  -- Frozen amount (cents)
-    currency          VARCHAR(3)   NOT NULL DEFAULT 'CNY',
+    currency          VARCHAR(3)   NOT NULL DEFAULT 'AUD',
     status            VARCHAR(16)  NOT NULL DEFAULT 'ACTIVE',
     version           BIGINT       NOT NULL DEFAULT 0,  -- Optimistic lock
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
@@ -534,12 +585,13 @@ CREATE TABLE ledger_entry (
     debit_account   VARCHAR(32)  NOT NULL,    -- Debit account
     credit_account  VARCHAR(32)  NOT NULL,    -- Credit account
     amount          BIGINT       NOT NULL,
-    currency        VARCHAR(3)   NOT NULL DEFAULT 'CNY',
-    entry_type      VARCHAR(32)  NOT NULL,    -- PAYMENT / REFUND / FEE
+    currency        VARCHAR(3)   NOT NULL DEFAULT 'AUD',
+    entry_type      VARCHAR(32)  NOT NULL,    -- PAYMENT / REVERSAL
     status          VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 CREATE INDEX idx_ledger_payment ON ledger_entry(payment_id);
+CREATE UNIQUE INDEX idx_ledger_payment_entry_type ON ledger_entry(payment_id, entry_type);
 
 -- Refund table
 CREATE TABLE refund_order (
@@ -558,7 +610,7 @@ CREATE TABLE audit_log (
     id              BIGSERIAL PRIMARY KEY,
     trace_id        VARCHAR(64),                          -- Trace ID
     service_name    VARCHAR(50)  NOT NULL,
-    action          VARCHAR(100) NOT NULL,                -- e.g. FREEZE_AMOUNT / TRANSFER / REVERSE_TRANSFER
+    action          VARCHAR(100) NOT NULL,                -- e.g. FREEZE_AMOUNT / TRANSFER / RECONCILE_REQUIRED
     resource_type   VARCHAR(50)  NOT NULL,                -- PAYMENT / REFUND / ACCOUNT
     resource_id     VARCHAR(100),
     detail          TEXT,
@@ -636,21 +688,22 @@ payflow-engine/
 │       ├── controller/
 │       │   └── PaymentController.java          # REST API entry point (incl. request record DTOs)
 │       ├── service/
-│       │   ├── PaymentService.java             # Payment creation (delegates to pipeline) + queries
-│       │   ├── RefundService.java              # Refund logic
+│       │   ├── PaymentService.java             # Payment creation (delegates to pipeline), startProcessing dispatch + queries
+│       │   ├── RefundService.java              # Refund saga (lock held until commit, cumulative refund cap)
 │       │   └── pipeline/
 │       │       ├── PaymentCreationPipeline.java # Pipeline orchestrator
 │       │       ├── PaymentCreationContext.java  # Pipeline context (incl. shortCircuit)
 │       │       ├── PaymentCreationStep.java     # Step interface
 │       │       └── step/
+│       │           ├── RequestValidationStep.java # Step 0: input validation (before the idempotency key)
 │       │           ├── IdempotencyStep.java     # Step 1: idempotency reservation
 │       │           ├── OrderPersistStep.java    # Step 2: order persistence
 │       │           ├── RiskCheckStep.java       # Step 3: risk check
 │       │           └── WorkflowStartStep.java   # Step 4: start Temporal workflow
 │       ├── workflow/
 │       │   ├── PaymentWorkflow.java            # Workflow interface
-│       │   ├── PaymentWorkflowImpl.java        # Workflow implementation (Saga orchestration)
-│       │   ├── PaymentActivities.java          # Activity interface (forward steps + compensations)
+│       │   ├── PaymentWorkflowImpl.java        # Dispatch, INTERNAL Saga (pre-transfer only), reconciliation
+│       │   ├── PaymentActivities.java          # Activity interface (dispatch, forward steps, compensations, status)
 │       │   ├── PaymentActivitiesImpl.java      # Activity implementations (Feign + Kafka + audit)
 │       │   └── PaymentWorkflowInput.java       # Workflow input DTO
 │       ├── dto/
@@ -681,15 +734,17 @@ payflow-engine/
 │       │   ├── AuditService.java               # @Async writes, captures traceId automatically
 │       │   └── AuditController.java            # /api/v1/audit/{logs|trace|resource}
 │       ├── mq/
-│       │   ├── PaymentEventProducer.java       # Kafka producer for notifications (writes the X-Trace-Id header)
-│       │   └── PaymentEventConsumer.java       # Deprecated stub — payment.created processing moved to Temporal
+│       │   ├── PaymentEventProducer.java       # Kafka producer (writes the X-Trace-Id header)
+│       │   ├── RailSettlementConsumer.java     # rail.settlement consumer (reads X-Trace-Id)
+│       │   └── KafkaTraceHeaders.java          # Restores X-Trace-Id from a Kafka header into MDC
 │       ├── config/
 │       │   ├── IdempotencyFilter.java          # Idempotency interceptor (Redis SETNX)
 │       │   ├── KafkaConfig.java                # Kafka config
 │       │   ├── WebConfig.java                  # Web config
 │       │   ├── TraceFilter.java                # Inbound X-Trace-Id → MDC
 │       │   ├── FeignTraceInterceptor.java      # Injects traceId into outbound Feign calls
-│       │   └── TemporalConfig.java             # Temporal WorkflowClient + worker registration
+│       │   ├── TemporalConfig.java             # Temporal WorkflowClient + worker registration
+│       │   └── TraceContextPropagator.java     # Carries MDC traceId into workflows and activities
 │       └── exception/
 │           ├── PaymentException.java
 │           └── GlobalExceptionHandler.java     # Incl. OptimisticLockException → 409
@@ -703,16 +758,17 @@ payflow-engine/
 │   └── src/main/java/com/payflow/account/
 │       ├── AccountApplication.java
 │       ├── controller/
-│       │   └── AccountController.java          # freeze / unfreeze / transfer / reverse-transfer / balance
+│       │   └── AccountController.java          # freeze / unfreeze / transfer / balance
 │       ├── service/
 │       │   └── AccountService.java             # TransactionTemplate + optimistic-lock retry (3 attempts)
 │       ├── domain/
-│       │   └── Account.java                    # @Version optimistic lock
+│       │   └── Account.java                    # @Version optimistic lock; balance ops reject amounts ≤ 0
 │       ├── config/
 │       │   └── TraceFilter.java                # Inbound X-Trace-Id → MDC
 │       ├── repository/
 │       │   └── AccountRepository.java
 │       └── exception/
+│           ├── InvalidAmountException.java     # → 400 INVALID_AMOUNT
 │           └── GlobalExceptionHandler.java     # OptimisticLockException → 409
 │   └── src/main/resources/
 │       ├── application.yml
@@ -731,6 +787,8 @@ payflow-engine/
 │       │   └── LedgerEntry.java
 │       ├── config/
 │       │   └── TraceFilter.java                # Inbound X-Trace-Id → MDC
+│       ├── exception/
+│       │   └── GlobalExceptionHandler.java     # IllegalArgumentException → 400
 │       └── repository/
 │           └── LedgerEntryRepository.java
 │   └── src/main/resources/
@@ -755,6 +813,9 @@ payflow-engine/
 │   └── consumer/
 │       └── kafka_consumer.go                   # Consumes Kafka events (extractTraceId)
 │
+├── rail-simulator/                 # Kafka reader/writer and HTTP health endpoint
+│   └── network/                    # Deterministic decisions and BECS batching
+├── scripts/demo-rails.sh           # Six-payment demo with balance and ledger assertions
 └── sql/                            # Database init scripts (run in lexical order at container startup)
     ├── 001_create_payment_order.sql
     ├── 002_create_account.sql
@@ -762,7 +823,9 @@ payflow-engine/
     ├── 004_create_refund_order.sql
     ├── 005_seed_accounts.sql       # Test account seed data (acc001-acc004)
     ├── 006_add_payment_order_version.sql  # PaymentOrder.version column (optimistic lock)
-    └── 006_create_audit_log.sql           # Audit log table
+    ├── 006_create_audit_log.sql           # Audit log table
+    ├── 007_switch_currency_to_aud.sql     # AUD defaults and demo balances
+    └── 008_add_payment_rails.sql          # Rail metadata, holds, payees and settlement accounts
 ```
 
 ---
@@ -777,7 +840,7 @@ The core rule of a banking system is that **money can neither appear nor disappe
 Payer (debit) 10000  ──>  Payee (credit) 10000
 ```
 
-At any moment `SUM(debit) == SUM(credit)`; otherwise the system raises an alarm.
+Each ledger row carries one amount and both account IDs. The demo verifies the posted credit and the corresponding account balance deltas.
 
 ### 8.2 Why freeze before transferring?
 
@@ -786,13 +849,13 @@ Freeze model:  available balance ─(freeze)─> frozen balance ─(confirm)─>
 Direct debit:  available balance ─(debit)─> payee's available balance (hard to roll back on failure)
 ```
 
-The freeze model provides **two-phase commit** semantics: even if a downstream step fails, the funds can be safely unfrozen and rolled back.
+The freeze reserves funds before transfer. External rails keep that reservation until a durable settlement or cancellation decision allows capture or release.
 
 ### 8.3 Why store amounts as BIGINT (cents)?
 
 - Floating-point numbers have precision problems: `0.1 + 0.2 ≠ 0.3`
 - Representing amounts as integers in the smallest currency unit (cents) avoids precision loss entirely
-- The presentation layer divides by 100 to convert to yuan
+- The presentation layer divides by 100 to convert to Australian dollars
 
 ### 8.4 High-Availability Guarantees
 
@@ -820,13 +883,23 @@ Temporal **workflow orchestration** solves these:
 ```
 Visibility:   Temporal UI shows every activity's status and full execution history
 Reliability:  built-in retries, timeouts, and deduplication (workflow ID = payment-{id})
-Compensation: Saga pattern — every forward step registers its exact inverse
+Compensation: Saga pattern — every step before the transfer registers its inverse;
+              after the transfer nothing is reversed (RECONCILE_REQUIRED instead)
 Durability:   workflow state is persisted, so execution resumes after a service restart
 ```
 
-Kafka is kept for the final notification broadcast (`payment.completed` / `payment.failed` / `notification.send`), which is a natural pub/sub use case.
+Kafka is kept for notification broadcast (`payment.completed` / `payment.failed` / `notification.send`) and for the rail simulator (`rail.submission` / `rail.settlement`), which are natural pub/sub use cases.
 
 ---
+
+### 8.6 Known limitations
+
+- The simulated rails use AUD throughout. FX, ISO 20022 messaging and external-rail refunds are outside the demo.
+- Ledger `verifyBalance` sums DEBIT and CREDIT entry types. Actual postings use PAYMENT and REVERSAL, so the endpoint cannot verify those postings.
+- Async audit writes can lose the caller’s MDC trace ID. Payment resource IDs also support audit queries.
+- Creation starts the Temporal workflow inside its database transaction, so `startProcessing` can run before the commit. It then fails with `NOT_FOUND` and Temporal retries it (up to 3 attempts). If the transaction rolls back after the start, the workflow fails without moving money.
+- An INTERNAL freeze or transfer whose response is lost (timeout) is not retried and is treated as not done; such orders need manual reconciliation.
+- Completion and failure notifications are fire-and-forget. A terminal database state can outlive a lost notification.
 
 ## 9. Local Setup Guide
 
@@ -839,7 +912,7 @@ Kafka is kept for the final notification broadcast (`payment.completed` / `payme
 | Maven | 3.9+ | Java project builds |
 | Node.js | 20+ | Frontend build |
 | Python | 3.12+ | Risk service |
-| Go | 1.22+ | Notification service |
+| Go | 1.22+ | Notification service and rail simulator |
 
 ### 9.2 Quick Start (recommended)
 
@@ -922,7 +995,13 @@ npm run dev
 
 Open in your browser: **http://localhost:3000**
 
+#### Terminal 8 — Rail Simulator (Go)
+
+Run `KAFKA_BROKER=<broker-address> go run .` in `rail-simulator/` with a broker advertised to the host. The health check is `GET http://localhost:8086/health`.
+
 ### 9.4 Starting Everything with Docker Compose
+
+The rail schema and seeds require a fresh PostgreSQL volume. When upgrading a disposable demo, run `docker compose down -v` first. This deletes the local database. Init scripts run on first initialization, and older data may contain duplicate ledger keys.
 
 ```bash
 # Start all services + infrastructure in one command
@@ -956,6 +1035,7 @@ Once everything is up, the services listen on the following ports:
 │ Ledger Service                   │ 8083   │ http://localhost:8083    │
 │ Risk Service                     │ 8084   │ http://localhost:8084    │
 │ Notification Service             │ 8085   │ http://localhost:8085    │
+│ Rail Simulator                   │ 8086   │ http://localhost:8086    │
 │ Temporal UI                      │ 8088   │ http://localhost:8088    │
 ├──────────────────────────────────┼────────┼──────────────────────────┤
 │ PostgreSQL                       │ 5432   │ localhost:5432           │
@@ -967,6 +1047,8 @@ Once everything is up, the services listen on the following ports:
 
 ### 9.6 Quick Verification
 
+With the services ready, run `scripts/demo-rails.sh` from the repo root with Bash, curl and jq. Set `GATEWAY` to override `http://localhost:8080`. The script prints six routing decisions, waits up to 150 seconds for settlement and checks five credits, one AC04 rejection, the ledger rows and all balance changes. On a fresh volume, acc001 starts with AUD 1,000,000.00 and the four settlement accounts start empty.
+
 ```bash
 # 1. Health checks
 curl http://localhost:8084/health        # Risk Service
@@ -977,10 +1059,10 @@ curl -X POST http://localhost:8080/api/v1/payments \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
   -d '{
-    "from_account": "ACC_001",
-    "to_account": "ACC_002",
+    "from_account": "acc001",
+    "to_account": "acc002",
     "amount": 10000,
-    "currency": "CNY",
+    "currency": "AUD",
     "payment_method": "BANK_TRANSFER",
     "memo": "Test payment"
   }'
@@ -992,7 +1074,7 @@ curl http://localhost:8080/api/v1/payments/PAY_XXXXXXXX_XXXXXX
 curl http://localhost:8080/api/v1/accounts
 
 # 5. Get an account balance
-curl http://localhost:8080/api/v1/accounts/ACC_001/balance
+curl http://localhost:8080/api/v1/accounts/acc001/balance
 
 # 6. Initiate a refund
 curl -X POST http://localhost:8080/api/v1/payments/PAY_XXXXXXXX_XXXXXX/refund \
@@ -1033,3 +1115,7 @@ redis-cli -h localhost -p 6379
 | Java services can't connect to PG | Confirm PostgreSQL has fully started: `docker-compose logs postgres` |
 | Frontend API requests return 404 | Confirm the Vite proxy points to Gateway Service (8080), or call the backend services directly |
 | Slow Maven downloads | Configure `~/.m2/settings.xml` to use a closer mirror (e.g. the Aliyun mirror) |
+
+### 9.9 CI/CD
+
+CI builds the rail simulator with Go 1.22 and runs `go vet ./...` and `go test ./...` alongside the existing service jobs. CD includes its container image in the service build matrix.

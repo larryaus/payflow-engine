@@ -64,6 +64,7 @@ services:
       - "8081:8081"
     environment:
       SERVER_PORT: "8081"
+      PAYFLOW_RAILS_RESUBMIT_AFTER: ${PAYFLOW_RAILS_RESUBMIT_AFTER:-PT2M}
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/payflow
       SPRING_DATASOURCE_USERNAME: payflow
       SPRING_DATASOURCE_PASSWORD: payflow_secret
@@ -117,6 +118,15 @@ services:
       - "8085:8085"
     environment:
       KAFKA_BROKERS: kafka:9092
+    depends_on:
+      - kafka
+
+  rail-simulator:
+    build: ./rail-simulator
+    ports:
+      - "8086:8086"
+    environment:
+      KAFKA_BROKER: kafka:9092
     depends_on:
       - kafka
 

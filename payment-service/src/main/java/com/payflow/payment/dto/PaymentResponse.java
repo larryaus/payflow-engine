@@ -9,5 +9,11 @@ public record PaymentResponse(
         @JsonProperty("to_account") String toAccount,
         Long amount,
         String currency,
-        @JsonProperty("created_at") String createdAt
+        @JsonProperty("created_at") String createdAt,
+        String rail,
+        @JsonProperty("routing_reason") String routingReason,
+        @JsonProperty("rail_reference") String railReference,
+        @JsonProperty("rail_result") String railResult,
+        @JsonProperty("rail_result_reason") String railResultReason,
+        @JsonProperty("reconcile_note") String reconcileNote
 ) {}

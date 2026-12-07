@@ -1,5 +1,6 @@
 package com.payflow.payment.domain;
 
+import com.payflow.payment.routing.Rail;
 import jakarta.persistence.*;
 import java.time.Instant;
 
@@ -27,7 +28,7 @@ public class PaymentOrder {
     private Long amount;
 
     @Column(nullable = false)
-    private String currency = "CNY";
+    private String currency = "AUD";
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
@@ -35,6 +36,25 @@ public class PaymentOrder {
 
     @Column(name = "payment_method", nullable = false)
     private String paymentMethod;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "rail", length = 16, nullable = false)
+    private Rail rail = Rail.INTERNAL;
+
+    @Column(name = "routing_reason", length = 255)
+    private String routingReason;
+
+    @Column(name = "rail_reference", length = 64)
+    private String railReference;
+
+    @Column(name = "rail_result", length = 16)
+    private String railResult;
+
+    @Column(name = "rail_result_reason", length = 256)
+    private String railResultReason;
+
+    @Column(name = "reconcile_note", length = 512)
+    private String reconcileNote;
 
     private String memo;
 
@@ -71,6 +91,18 @@ public class PaymentOrder {
     public void setStatus(PaymentStatus status) { this.status = status; }
     public String getPaymentMethod() { return paymentMethod; }
     public void setPaymentMethod(String paymentMethod) { this.paymentMethod = paymentMethod; }
+    public Rail getRail() { return rail; }
+    public void setRail(Rail rail) { this.rail = rail; }
+    public String getRoutingReason() { return routingReason; }
+    public void setRoutingReason(String routingReason) { this.routingReason = routingReason; }
+    public String getRailReference() { return railReference; }
+    public void setRailReference(String railReference) { this.railReference = railReference; }
+    public String getRailResult() { return railResult; }
+    public void setRailResult(String railResult) { this.railResult = railResult; }
+    public String getRailResultReason() { return railResultReason; }
+    public void setRailResultReason(String railResultReason) { this.railResultReason = railResultReason; }
+    public String getReconcileNote() { return reconcileNote; }
+    public void setReconcileNote(String reconcileNote) { this.reconcileNote = reconcileNote; }
     public String getMemo() { return memo; }
     public void setMemo(String memo) { this.memo = memo; }
     public String getCallbackUrl() { return callbackUrl; }

@@ -10,6 +10,8 @@ const resultColor: Record<string, string> = {
   FAILED: 'red',
   INFO: 'blue',
   COMPLETED: 'green',
+  SUBMITTED: 'processing',
+  CANCELLING: 'orange',
   PROCESSING: 'orange',
 };
 

@@ -1,7 +1,7 @@
 package com.payflow.payment.config;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.common.TopicPartition;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -12,6 +12,21 @@ import org.springframework.util.backoff.FixedBackOff;
 
 @Configuration
 public class KafkaConfig {
+
+    @Bean
+    public NewTopic railSubmission() {
+        return new NewTopic("rail.submission", 1, (short) 1);
+    }
+
+    @Bean
+    public NewTopic railSettlement() {
+        return new NewTopic("rail.settlement", 1, (short) 1);
+    }
+
+    @Bean
+    public NewTopic railSettlementDlt() {
+        return new NewTopic("rail.settlement.DLT", 1, (short) 1);
+    }
 
     /**
      * Retries up to 3 times with a 1s delay, then publishes to the dead-letter

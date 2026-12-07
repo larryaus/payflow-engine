@@ -51,7 +51,9 @@ public class PaymentController {
         return ResponseEntity.status(HttpStatus.CREATED).body(new CreatePaymentResponse(
                 order.getPaymentId(),
                 order.getStatus().name(),
-                order.getCreatedAt().toString()
+                order.getCreatedAt().toString(),
+                order.getRail().name(),
+                order.getRoutingReason()
         ));
     }
 
@@ -151,7 +153,13 @@ public class PaymentController {
                 order.getToAccount(),
                 order.getAmount(),
                 order.getCurrency(),
-                order.getCreatedAt().toString()
+                order.getCreatedAt().toString(),
+                order.getRail().name(),
+                order.getRoutingReason(),
+                order.getRailReference(),
+                order.getRailResult(),
+                order.getRailResultReason(),
+                order.getReconcileNote()
         );
     }
 }

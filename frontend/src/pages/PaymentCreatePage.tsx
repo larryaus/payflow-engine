@@ -9,7 +9,7 @@ function PaymentCreatePage() {
 
   const onFinish = async (values: CreatePaymentRequest) => {
     try {
-      // 将元转换为分
+      // 将澳元转换为分
       const request = { ...values, amount: Math.round(values.amount * 100) };
       const result = await createPayment(request);
       message.success(`支付单创建成功: ${result.payment_id}`);
@@ -40,7 +40,7 @@ function PaymentCreatePage() {
 
         <Form.Item
           name="amount"
-          label="金额 (元)"
+          label="金额 (澳元)"
           rules={[
             { required: true, message: '请输入金额' },
             { type: 'number', min: 0.01, message: '金额必须大于 0' },
@@ -50,17 +50,13 @@ function PaymentCreatePage() {
             style={{ width: '100%' }}
             precision={2}
             placeholder="0.00"
-            addonAfter="CNY"
+            addonAfter="AUD"
           />
         </Form.Item>
 
-        <Form.Item name="currency" label="币种" initialValue="CNY">
-          <Select
-            options={[
-              { value: 'CNY', label: '人民币 (CNY)' },
-              { value: 'USD', label: '美元 (USD)' },
-            ]}
-          />
+        {/* 账户余额与账本只记 AUD，后端会拒绝其他币种 */}
+        <Form.Item name="currency" label="币种" initialValue="AUD">
+          <Select disabled options={[{ value: 'AUD', label: '澳元 (AUD)' }]} />
         </Form.Item>
 
         <Form.Item

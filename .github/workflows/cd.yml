@@ -27,6 +27,7 @@ jobs:
           - ledger-service
           - risk-service
           - notification-service
+          - rail-simulator
     steps:
       - uses: actions/checkout@v4
 

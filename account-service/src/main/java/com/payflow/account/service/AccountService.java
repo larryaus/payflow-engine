@@ -1,6 +1,11 @@
 package com.payflow.account.service;
 
 import com.payflow.account.domain.Account;
+import com.payflow.account.domain.AccountHold;
+import com.payflow.account.domain.AccountHold.Status;
+import com.payflow.account.exception.HoldConflictException;
+import com.payflow.account.exception.InvalidAmountException;
+import com.payflow.account.repository.AccountHoldRepository;
 import com.payflow.account.repository.AccountRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,10 +23,13 @@ public class AccountService {
     private static final int MAX_RETRIES = 3;
 
     private final AccountRepository accountRepository;
+    private final AccountHoldRepository holdRepository;
     private final TransactionTemplate transactionTemplate;
 
-    public AccountService(AccountRepository accountRepository, PlatformTransactionManager txManager) {
+    public AccountService(AccountRepository accountRepository, AccountHoldRepository holdRepository,
+                          PlatformTransactionManager txManager) {
         this.accountRepository = accountRepository;
+        this.holdRepository = holdRepository;
         this.transactionTemplate = new TransactionTemplate(txManager);
     }
 
@@ -67,20 +75,64 @@ public class AccountService {
         }));
     }
 
-    /**
-     * 逆向转账补偿: 从收款方可用余额扣回，退回付款方冻结余额 (transfer 的精确逆操作)
-     * 仅用于 Saga 补偿，之后由 unfreezeAmount 补偿把冻结资金释放回可用余额
-     */
-    public void reverseTransfer(String fromAccountId, String toAccountId, Long amount) {
+    public AccountHold getHold(String referenceId) {
+        return holdRepository.findByReferenceId(referenceId)
+                .orElseThrow(() -> new IllegalArgumentException("Hold not found: " + referenceId));
+    }
+
+    private AccountHold lockHold(String referenceId) {
+        return holdRepository.findByReferenceIdForUpdate(referenceId)
+                .orElseThrow(() -> new IllegalArgumentException("Hold not found: " + referenceId));
+    }
+
+    public void createHold(String referenceId, String accountId, Long amount) {
+        if (amount == null || amount <= 0) {
+            throw new InvalidAmountException("Amount must be a positive number of cents: " + amount);
+        }
         retryOnOptimisticLock(() -> transactionTemplate.executeWithoutResult(status -> {
-            Account from = getAccount(fromAccountId);
+            if (holdRepository.insertIfAbsent(referenceId, accountId, amount, Status.HELD.name()) == 1) {
+                getAccount(accountId).hold(amount);
+                return;
+            }
+            AccountHold hold = lockHold(referenceId);
+            if (hold.getStatus() == Status.RELEASED || !accountId.equals(hold.getAccountId())
+                    || !amount.equals(hold.getAmount())) {
+                throw new HoldConflictException(referenceId);
+            }
+        }));
+    }
+
+    public void captureHold(String referenceId, String toAccountId) {
+        retryOnOptimisticLock(() -> transactionTemplate.executeWithoutResult(status -> {
+            AccountHold hold = lockHold(referenceId);
+            if (hold.getStatus() == Status.CAPTURED && toAccountId.equals(hold.getCapturedTo())) {
+                return;
+            }
+            if (hold.getStatus() != Status.HELD) {
+                throw new HoldConflictException(referenceId);
+            }
+            Account from = getAccount(hold.getAccountId());
             Account to = getAccount(toAccountId);
+            from.captureHold(hold.getAmount());
+            to.credit(hold.getAmount());
+            hold.capture(toAccountId);
+        }));
+    }
 
-            to.deductAvailable(amount);
-            from.restoreFrozen(amount);
-
-            accountRepository.save(from);
-            accountRepository.save(to);
+    public void releaseHold(String referenceId, String accountId) {
+        retryOnOptimisticLock(() -> transactionTemplate.executeWithoutResult(status -> {
+            // 先写入释放记录, 防止延迟到达的冻结请求再次占用余额
+            if (holdRepository.insertIfAbsent(referenceId, accountId, 0L, Status.RELEASED.name()) == 1) {
+                return;
+            }
+            AccountHold hold = lockHold(referenceId);
+            if (!accountId.equals(hold.getAccountId()) || hold.getStatus() == Status.CAPTURED) {
+                throw new HoldConflictException(referenceId);
+            }
+            if (hold.getStatus() == Status.HELD) {
+                getAccount(accountId).releaseHold(hold.getAmount());
+                hold.release();
+            }
         }));
     }
 

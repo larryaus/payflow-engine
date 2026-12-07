@@ -39,11 +39,24 @@ public class AccountClientFallbackFactory implements FallbackFactory<AccountClie
             }
 
             @Override
-            public void reverseTransfer(String fromAccount, String toAccount, Long amount) {
+            public void createHold(String ref, String accountId, Long amount) {
                 FallbackPolicy.rethrowIfClientError(cause);
-                log.error("Account service unavailable on reverseTransfer. from={} to={} amount={}: {}",
-                        fromAccount, toAccount, amount, cause.getMessage());
-                throw new PaymentException("SERVICE_UNAVAILABLE", "账户服务不可用，无法逆向转账");
+                log.error("Account service unavailable on createHold. reference={}: {}", ref, cause.getMessage());
+                throw new PaymentException("SERVICE_UNAVAILABLE", "账户服务不可用");
+            }
+
+            @Override
+            public void captureHold(String ref, String toAccount) {
+                FallbackPolicy.rethrowIfClientError(cause);
+                log.error("Account service unavailable on captureHold. reference={}: {}", ref, cause.getMessage());
+                throw new PaymentException("SERVICE_UNAVAILABLE", "账户服务不可用");
+            }
+
+            @Override
+            public void releaseHold(String ref, String accountId) {
+                FallbackPolicy.rethrowIfClientError(cause);
+                log.error("Account service unavailable on releaseHold. reference={}: {}", ref, cause.getMessage());
+                throw new PaymentException("SERVICE_UNAVAILABLE", "账户服务不可用");
             }
         };
     }

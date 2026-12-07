@@ -31,10 +31,11 @@ public class RiskCheckStep implements PaymentCreationStep {
                 order.getFromAccount(), order.getToAccount(), order.getAmount());
         if (!riskPass) {
             order.transitTo(PaymentStatus.REJECTED);
-            paymentOrderRepository.save(order);
+            order = paymentOrderRepository.save(order);
             throw new PaymentException("RISK_REJECTED", "风控拒绝此交易");
         }
         order.transitTo(PaymentStatus.PENDING);
-        paymentOrderRepository.save(order);
+        order = paymentOrderRepository.save(order);
+        ctx.setOrder(order);
     }
 }

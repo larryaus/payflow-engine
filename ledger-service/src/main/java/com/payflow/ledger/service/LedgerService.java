@@ -1,6 +1,7 @@
 package com.payflow.ledger.service;
 
 import com.payflow.ledger.domain.LedgerEntry;
+import com.payflow.ledger.exception.LedgerConflictException;
 import com.payflow.ledger.repository.LedgerEntryRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,39 +25,27 @@ public class LedgerService {
     @Transactional
     public LedgerEntry createEntry(String referenceId, String debitAccount,
                                     String creditAccount, Long amount) {
-        LedgerEntry entry = new LedgerEntry();
-        entry.setEntryId("LED_" + UUID.randomUUID().toString().substring(0, 12));
-        entry.setPaymentId(referenceId);
-        entry.setDebitAccount(debitAccount);
-        entry.setCreditAccount(creditAccount);
-        entry.setAmount(amount);
-        entry.setEntryType("PAYMENT");
-        entry.setStatus("COMPLETED");
-        return repository.save(entry);
+        return post(referenceId, "PAYMENT", debitAccount, creditAccount, amount);
     }
 
-    /**
-     * 记账冲销补偿: 创建借贷互换的 REVERSAL 分录，使双边账目归零
-     * 账本记录不可删除，冲销是唯一正确的会计补偿方式
-     */
     @Transactional
-    public LedgerEntry reverseEntry(String paymentId) {
-        List<LedgerEntry> entries = repository.findByPaymentId(paymentId);
-        LedgerEntry original = entries.stream()
-                .filter(e -> "PAYMENT".equals(e.getEntryType()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "No PAYMENT ledger entry found for paymentId: " + paymentId));
+    public LedgerEntry reverseEntry(String originalReferenceId, String debitAccount,
+                                     String creditAccount, Long amount) {
+        return post("REVERSAL_" + originalReferenceId, "REVERSAL", creditAccount, debitAccount, amount);
+    }
 
-        LedgerEntry reversal = new LedgerEntry();
-        reversal.setEntryId("LED_" + UUID.randomUUID().toString().substring(0, 12));
-        reversal.setPaymentId(paymentId);
-        reversal.setDebitAccount(original.getCreditAccount());   // 借贷互换
-        reversal.setCreditAccount(original.getDebitAccount());   // 借贷互换
-        reversal.setAmount(original.getAmount());
-        reversal.setEntryType("REVERSAL");
-        reversal.setStatus("COMPLETED");
-        return repository.save(reversal);
+    private LedgerEntry post(String referenceId, String entryType, String debitAccount,
+                             String creditAccount, Long amount) {
+        validate(debitAccount, creditAccount, amount);
+        String prefix = entryType.equals("REVERSAL") ? "LED_REV_" : "LED_";
+        String entryId = prefix + UUID.randomUUID().toString().substring(0, 12);
+        repository.insertIfAbsent(entryId, referenceId, debitAccount, creditAccount, amount, entryType);
+        LedgerEntry stored = repository.findByPaymentIdAndEntryType(referenceId, entryType).orElseThrow();
+        if (!debitAccount.equals(stored.getDebitAccount()) || !creditAccount.equals(stored.getCreditAccount())
+                || !amount.equals(stored.getAmount())) {
+            throw new LedgerConflictException(referenceId);
+        }
+        return stored;
     }
 
     public List<LedgerEntry> getEntriesByPaymentId(String paymentId) {
@@ -70,5 +59,15 @@ public class LedgerService {
         Long totalDebit = repository.sumAllDebits();
         Long totalCredit = repository.sumAllCredits();
         return totalDebit != null && totalDebit.equals(totalCredit);
+    }
+
+    /** 分录金额必须为正, 借贷双方必须不同 — 负数分录会让借贷方向反转 */
+    private static void validate(String debitAccount, String creditAccount, Long amount) {
+        if (amount == null || amount <= 0) {
+            throw new IllegalArgumentException("Amount must be a positive number of cents: " + amount);
+        }
+        if (debitAccount.equals(creditAccount)) {
+            throw new IllegalArgumentException("Debit and credit account must differ");
+        }
     }
 }

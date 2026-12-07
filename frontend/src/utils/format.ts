@@ -1,7 +1,7 @@
 import type { PaymentStatus } from '../types';
 
 /**
- * 将分转换为元显示
+ * 将分转换为澳元显示
  */
 export function formatAmount(cents: number): string {
   return (cents / 100).toFixed(2);
@@ -27,6 +27,8 @@ export function formatTime(iso: string): string {
 export const statusConfig: Record<PaymentStatus, { label: string; color: string }> = {
   CREATED: { label: '已创建', color: 'default' },
   PENDING: { label: '待处理', color: 'blue' },
+  SUBMITTED: { label: '已提交渠道', color: 'processing' },
+  CANCELLING: { label: '取消中', color: 'orange' },
   PROCESSING: { label: '处理中', color: 'orange' },
   COMPLETED: { label: '已完成', color: 'green' },
   FAILED: { label: '失败', color: 'red' },
