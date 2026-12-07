@@ -90,7 +90,7 @@ class RequestValidationStepTest {
         IdempotencyStep idempotencyStep = mock(IdempotencyStep.class);
         OrderPersistStep orderPersistStep = mock(OrderPersistStep.class);
         PaymentCreationPipeline pipeline = new PaymentCreationPipeline(step, mock(RoutingStep.class), idempotencyStep,
-                orderPersistStep, mock(RiskCheckStep.class), mock(EventPublishStep.class));
+                orderPersistStep, mock(RiskCheckStep.class), mock(WorkflowStartStep.class));
 
         CreatePaymentRequest negative = request("acc001", "acc002", -1L, "AUD", "BANK_TRANSFER", null, null);
         assertThatThrownBy(() -> pipeline.execute("key-1", negative)).isInstanceOf(PaymentException.class);

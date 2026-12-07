@@ -32,17 +32,6 @@ public class PaymentEventProducer {
         this.objectMapper = objectMapper;
     }
 
-    public void sendPaymentCreated(PaymentOrder order) {
-        log.info("Publishing payment.created event for {}", order.getPaymentId());
-        sendWithTrace("payment.created", order.getFromAccount(), toJson(Map.of(
-                "payment_id", order.getPaymentId(),
-                "from_account", order.getFromAccount(),
-                "to_account", order.getToAccount(),
-                "amount", order.getAmount(),
-                "event", "CREATED"
-        )));
-    }
-
     public void sendPaymentCompleted(PaymentOrder order) {
         log.info("Publishing payment.completed event for {}", order.getPaymentId());
         Map<String, Object> event = new LinkedHashMap<>();

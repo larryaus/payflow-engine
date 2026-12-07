@@ -37,7 +37,7 @@ func Decide(s Submission, emitted time.Time) Settlement {
 	return result
 }
 
-// RunBatch owns the BECS queue. At shutdown unreported submissions are recovered by the sweeper.
+// RunBatch owns the BECS queue. At shutdown unreported submissions are resubmitted by the payment workflow.
 func RunBatch(ctx context.Context, input <-chan Submission, ticks <-chan time.Time, emit func(Submission)) {
 	var queue []Submission
 	var number int

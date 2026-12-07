@@ -43,22 +43,32 @@ PayFlow routes AUD payments between local accounts and four simulated Australian
          │
          ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         Message Queue (Kafka)                               │
-│  Topics: payment.created | payment.completed | payment.failed               │
-│          notification.send | rail.submission | rail.settlement              │
+│                         Temporal Server (port 7233)                         │
+│  Workflow: PaymentWorkflow  |  Task Queue: payment-workflow-queue           │
+│  INTERNAL: freeze → ledger → transfer → complete (Saga before transfer)     │
+│  External rails: hold → rail.submission → railSettled signal / recheck timer│
 └──────────────────────────────┬──────────────────────────────────────────────┘
-                               │
+                               │ workflow activities (sync Feign)
          ┌─────────────────────┼─────────────────────┐
          ▼                     ▼                      ▼
 ┌────────────────────┐  ┌────────────────────┐  ┌──────────────────────────────┐
-│  PostgreSQL        │  │  Redis             │  │  Ledger Service              │
-│  (primary DB)      │  │  (cache / locks /  │  │  (bookkeeping / entries)     │
-│                    │  │   rate limiting)   │  │                              │
-│ - Payment orders   │  │ - Idempotency      │  │ - Double-entry bookkeeping   │
-│ - Accounts         │  │ - Distributed lock │  │ - Transactional consistency  │
-│ - Ledger entries   │  │ - Gateway limiter  │  │                              │
-│ - Refunds          │  │                    │  │                              │
+│  Account Service   │  │  Ledger Service    │  │  Kafka                       │
+│  freeze / transfer │  │  double-entry      │  │  payment.completed           │
+│  + holds           │  │  + reversal        │  │  payment.failed              │
+│                    │  │                    │  │  notification.send           │
+│                    │  │                    │  │  rail.submission / .settlement│
 └────────────────────┘  └────────────────────┘  └──────────────────────────────┘
+
+┌────────────────────┐  ┌────────────────────┐
+│  PostgreSQL        │  │  Redis             │
+│  (primary DB)      │  │  (cache / locks /  │
+│                    │  │   rate limiting)   │
+│ - Payment orders   │  │ - Idempotency      │
+│ - Accounts         │  │ - Distributed lock │
+│ - Ledger entries   │  │ - Gateway limiter  │
+│ - Refunds          │  │                    │
+│ - Audit log        │  │                    │
+└────────────────────┘  └────────────────────┘
 ```
 
 ---
@@ -75,6 +85,8 @@ PayFlow routes AUD payments between local accounts and four simulated Australian
 | `risk-service` | Risk rule engine, blacklist, amount limits | Python 3.12 + FastAPI | 8084 |
 | `notification-service` | Webhook callback notifications | Go 1.22 | 8085 |
 | `rail-simulator` | Simulated NPP, BECS, RITS and SWIFT network | Go 1.22 + Kafka | 8086 |
+| `temporal` | Workflow orchestration engine (payment processing) | Temporal 1.24 | 7233 |
+| `temporal-ui` | Temporal web console | Temporal UI 2.26 | 8088 |
 
 ---
 
@@ -246,6 +258,8 @@ GET /actuator/env         # Environment variables
 
 ## 4. Payment Flow
 
+Async processing is orchestrated by a **Temporal workflow** (replacing the earlier Kafka `payment.created` choreography). The synchronous request ends once risk passes and the workflow is started; the workflow then drives every step as an activity: freeze → ledger → transfer for INTERNAL payments, and hold → submit → wait for the settlement signal for external rails.
+
 The router evaluates these rules in order before reserving the idempotency key. Creation and status responses include the selected rail and the routing reason.
 
 | First matching rule | Rail | Destination for settled funds |
@@ -268,61 +282,60 @@ The router evaluates these rules in order before reserving the idempotency key. 
 The following sequence shows an INTERNAL transfer.
 
 ```
-Client             Nginx(frontend)    GatewaySvc      PaymentSvc      RiskSvc       AccountSvc      LedgerSvc       Kafka         NotifySvc
-  │                     │                │               │              │               │              │              │
-  │  POST /payments     │                │               │              │               │              │              │
-  │────────────────────>│                │               │              │               │              │              │
-  │                     │  proxy_pass    │               │              │               │              │              │
-  │                     │───────────────>│               │              │               │              │              │
-  │                     │                │  JWT auth     │              │               │              │              │
-  │                     │                │  Limit 10r/s  │              │               │              │              │
-  │                     │                │  Add Trace ID │              │               │              │              │
-  │                     │                │  Routing      │              │               │              │              │
-  │                     │                │──────────────>│               │              │               │              │
-  │                     │                │  Idempotency  │              │               │              │              │
-  │                     │                │  (Redis SETNX)│              │               │              │              │
-  │                     │                │  Persist order│              │               │              │              │
-  │                     │                │  (CREATED)    │              │               │              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │                │  1.Risk check (sync)         │               │              │              │
-  │                     │                │──────────────>│              │               │              │              │
-  │                     │                │  PASS→PENDING │              │               │              │              │
-  │                     │                │<──────────────│              │               │              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │                │  2.Publish payment.created   │               │              │              │
-  │                     │                │────────────────────────────────────────────────────────────>│              │
-  │  201 Created        │                │               │              │               │              │              │
-  │<────────────────────│                │               │              │               │              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │  (async via Kafka consumer)    │              │               │              │              │
-  │                     │                │  3.Freeze     │              │               │              │              │
-  │                     │                │  (PROCESSING) │──────────────────────────────────────────> │              │
-  │                     │                │               │  freeze: OK  │               │              │              │
-  │                     │                │               │<─────────────│               │              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │                │               │  4.Ledger    │               │              │              │
-  │                     │                │──────────────────────────────────────────────────────────> │              │
-  │                     │                │               │  entry OK    │               │              │              │
-  │                     │                │               │<─────────────────────────────│              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │                │  5.Transfer   │              │               │              │              │
-  │                     │                │─────────────────────────────>│               │              │              │
-  │                     │                │  transfer OK (COMPLETED)      │               │              │              │
-  │                     │                │<─────────────────────────────│               │              │              │
-  │                     │                │               │              │               │              │              │
-  │                     │                │  6.Publish payment.completed │               │              │              │
-  │                     │                │────────────────────────────────────────────────────────────>│              │
-  │                     │                │               │              │               │              │─────────────>│
-  │                     │                │               │              │               │              │  7.Webhook   │──> callback
+Client         Nginx          GatewaySvc     PaymentSvc     RiskSvc        Temporal       AccountSvc     LedgerSvc      Kafka          NotifySvc
+  │              │              │              │              │              │              │              │              │              │
+  │ POST /payments              │              │              │              │              │              │              │              │
+  │─────────────>│              │              │              │              │              │              │              │              │
+  │              │ proxy_pass   │              │              │              │              │              │              │              │
+  │              │─────────────>│              │              │              │              │              │              │              │
+  │              │              │ JWT auth     │              │              │              │              │              │              │
+  │              │              │ Limit 10r/s  │              │              │              │              │              │              │
+  │              │              │ Add Trace ID │              │              │              │              │              │              │
+  │              │              │ Routing      │              │              │              │              │              │              │
+  │              │              │─────────────>│              │              │              │              │              │              │
+  │              │              │              │ Idempotency  │              │              │              │              │              │
+  │              │              │              │ (Redis SETNX)│              │              │              │              │              │
+  │              │              │              │ Persist order│              │              │              │              │              │
+  │              │              │              │ (CREATED)    │              │              │              │              │              │
+  │              │              │              │              │              │              │              │              │              │
+  │              │              │              │ 1.Risk check │              │              │              │              │              │
+  │              │              │              │─────────────>│              │              │              │              │              │
+  │              │              │              │ PASS→PENDING │              │              │              │              │              │
+  │              │              │              │<─────────────│              │              │              │              │              │
+  │              │              │              │              │              │              │              │              │              │
+  │              │              │              │ 2.Start workflow payment-{id}              │              │              │              │
+  │              │              │              │────────────────────────────>│              │              │              │              │
+  │ 201 Created  │              │              │              │              │              │              │              │              │
+  │<───────────────────────────────────────────│              │              │              │              │              │              │
+  │              │              │              │              │              │              │              │              │              │
+  │              │              │              │              │              │ (async, Temporal activities)│              │              │
+  │              │              │              │ 3.startProcessing (PROCESSING)             │              │              │              │
+  │              │              │              │<────────────────────────────│              │              │              │              │
+  │              │              │              │              │              │ 4.freezeAmount              │              │              │
+  │              │              │              │              │              │─────────────>│              │              │              │
+  │              │              │              │              │              │ 5.createLedgerEntry         │              │              │
+  │              │              │              │              │              │────────────────────────────>│              │              │
+  │              │              │              │              │              │ 6.transfer   │              │              │              │
+  │              │              │              │              │              │─────────────>│              │              │              │
+  │              │              │              │ 7.markCompleted (COMPLETED) │              │              │              │              │
+  │              │              │              │<────────────────────────────│              │              │              │              │
+  │              │              │              │              │              │ 8.payment.completed         │              │              │
+  │              │              │              │              │              │───────────────────────────────────────────>│              │
+  │              │              │              │              │              │              │              │              │─────────────>│
+  │              │              │              │              │              │              │              │              │              │ 9.Webhook ──> callback
 ```
 
-**Failure compensation (Saga):** Failure handling splits into two paths depending on whether the transfer has already happened:
-- **Failure before transfer**: compensate in reverse order `reverseEntry → unfreezeAmount`, mark the status `FAILED` → publish `payment.failed`.
-- **Failure after transfer** (DB save or event publish error): the money has already moved, so **compensation is strictly forbidden**. Audit `RECONCILE_REQUIRED` and make a best-effort attempt to correct the order to `COMPLETED`; anything left over is handled by the reconciliation job.
+**Dispatch and dedupe:** the first activity, `startProcessing`, re-reads the order and does nothing unless it is still `PENDING` with no `reconcile_note` (an activity retry or a restart can never re-run a completed payment). External rails return `EXTERNAL` without side effects and continue in the rail loop (section 4.2). An INTERNAL order is claimed under the payer's Redisson lock (`account:lock:{accountId}`): re-read `PENDING`, save `PROCESSING`, and `@Version` arbitrates concurrent claims. The lock is thread-bound, so it covers the claim only, not the later activities.
 
-**Kafka redelivery protection:** On entry, `processPaymentAsync` skips immediately if `status != PENDING` (prevents a double charge when the same offset is replayed after a consumer restart).
+**Failure handling splits on whether the transfer has happened** (`PaymentWorkflowImpl`, Temporal `Saga` class):
+- **Failure before the transfer**: the registered compensations run in reverse — `reverseLedgerEntry` (if the entry was created), then `unfreezeAmount` (if frozen). Each compensation catches, logs and audits its own failure, so the next one still runs. Then `markFailed` → publish `payment.failed`.
+- **Failure after the transfer** (`markCompleted` or the `payment.completed` publish still failing after retries): the money has already moved, so **compensation is strictly forbidden** — `transfer` registers no compensation. `markReconcileRequired` audits `RECONCILE_REQUIRED` and makes a best-effort attempt to correct the order to `COMPLETED`; anything left over is handled by the reconciliation job.
 
-**Account lock busy:** if the payer's Redisson lock cannot be acquired within 5s, nothing has been frozen yet, so the order goes straight from `PENDING` to `FAILED` and `payment.failed` is published.
+**Retries:** `freezeAmount`, `transfer` and `unfreezeAmount` are not idempotent, so they run once. Status, notification and ledger activities (ledger postings are idempotent on `(payment_id, entry_type)`) retry up to 3 times. The status activities (`markCompleted` / `markFailed`) are no-ops when the order already has the target status.
+
+**At-most-once start:** the workflow ID is `payment-{paymentId}` with a `REJECT_DUPLICATE` reuse policy, and a duplicate request short-circuits in `IdempotencyStep` before the workflow is started.
+
+**Account lock busy:** if the payer's lock cannot be acquired within 5s, nothing has been frozen yet, so the order goes straight from `PENDING` to `FAILED` and `payment.failed` is published.
 
 **Refund flow (synchronous, `RefundService`):** the per-payment lock `refund:lock:{paymentId}` is held from validation until the final state is committed, so refunds of one payment run one at a time.
 1. **Reserve** (local transaction): check the payment is `COMPLETED` and the amount fits the refundable balance, insert the refund as `PROCESSING`, commit.
@@ -351,7 +364,15 @@ On startup the simulator creates `rail.submission` and `rail.settlement` (1 part
 
 On `rail.settlement`, payment-service claims the result on the order before moving money. SETTLED posts the payer-to-settlement ledger entry, captures the hold and completes the order. REJECTED releases the hold and fails the order. Each hold operation is idempotent on payment ID. Ledger postings and reversals enforce uniqueness on `(payment_id, entry_type)` and compare the stored accounts and amount on replay.
 
-Every 30 seconds the sweeper locks and re-reads external orders older than `PAYFLOW_RAILS_RESUBMIT_AFTER` (default `PT2M`). It republishes an unclaimed submission, finishes a claimed result locally, or completes pre-submission cancellation. A rail or result mismatch or a business conflict stores a `reconcile_note` for manual review. Automatic recovery skips that order. A transient settlement failure (busy payer lock, 409 `CONCURRENT_MODIFICATION`, an unavailable service) is retried by the listener's shared `DefaultErrorHandler`: 3 retries, 1 second apart. After that the message goes to `rail.settlement.DLT`, even a valid one, just like a malformed message. Recovery then falls to the sweeper: once the order is older than the stale age, it resumes a claimed result or republishes an unclaimed submission.
+Each external order lives in its own `PaymentWorkflow`, which replaced the old 30-second sweeper:
+
+```
+submitToRail ──► wait: railSettled signal  ──► applySettlement ──► finished? ── yes ──► apply any late results, end
+                   or recheck timer        ──► recheckRail     ──┘     │ no
+                   (PAYFLOW_RAILS_RESUBMIT_AFTER, default PT2M)        └──► wait again (continue-as-new every 100 rechecks)
+```
+
+`RailSettlementConsumer` validates the message and signals `railSettled` to workflow `payment-{paymentId}`; the claim and the money calls run in the `applySettlement` activity. When the timer fires first, `recheckRail` republishes an unclaimed submission, resumes a claimed result, cancels a submission that never reached SUBMITTED, or finishes a cancellation. Every step is safe to repeat, so an activity that still fails after its retries (busy payer lock, 409 `CONCURRENT_MODIFICATION`, an unavailable service) is simply left to the next recheck. If no workflow is running for the payment (it has finished, or was never started), the consumer hands the result to `RailSettlementService` directly: a duplicate has no side effects and an opposing result stores a `reconcile_note`. A rail or result mismatch or a business conflict stores a `reconcile_note` for manual review, and the workflow stops at that point. A message that cannot be parsed or delivered (Temporal unavailable) is retried by the listener's shared `DefaultErrorHandler` 3 times, 1 second apart, then goes to `rail.settlement.DLT`; the next recheck republishes the submission and the simulator replays the same result.
 
 ---
 
@@ -441,24 +462,33 @@ Hot account handling:
 └── Merged debits: batch requests for the same account
 ```
 
-### 5.5 Async + Event-Driven
+### 5.5 Async + Temporal Workflow Orchestration
 
 ```
-Sync: validate → route → reserve key → persist → risk check → publish payment.created → return 201
-Internal async: freeze → post ledger → transfer → notify
+Sync: validate → route → reserve key → persist → risk check → start Temporal workflow → return 201
+Internal async (Temporal): startProcessing → freezeAmount → createLedgerEntry → transfer
+                           → markCompleted → sendCompletedNotification
+Saga (pre-transfer only):  reverseLedgerEntry → unfreezeAmount → markFailed → sendFailedNotification
+Post-transfer failure:     markReconcileRequired (RECONCILE_REQUIRED, best-effort COMPLETED) — never compensate
 External async: hold → submit → await network decision → settle or release → notify
 
+Temporal workflow configuration:
+├── Task queue:        payment-workflow-queue
+├── Workflow ID:       payment-{paymentId}  (REJECT_DUPLICATE reuse policy)
+├── Activity retries:  freeze / transfer / unfreeze run once (not idempotent);
+│                      status, ledger and notification activities retry ≤3×; startToCloseTimeout=30s
+└── Saga:              sequential, continueWithError; only steps before the transfer register compensation
+
 Kafka topic design:
-├── payment.created     (Producer: payment-service; partitioned by from_account to preserve per-account ordering)
-├── payment.completed   (Producer: payment-service)
-├── payment.failed      (Producer: payment-service)
+├── payment.completed   (Producer: payment-service workflow activity / rail settlement)
+├── payment.failed      (Producer: payment-service workflow activity / rail settlement)
 ├── rail.submission     (payment-service → rail-simulator, keyed by payment_id)
 ├── rail.settlement     (rail-simulator → payment-service, keyed by payment_id)
 └── notification.send   (Consumer: notification-service)
 
 Note: ledger.entry and risk.alert do not exist in the code.
-Ledger operations go through synchronous REST calls to ledger-service, not Kafka.
-Every event message carries an X-Trace-Id header so cross-process tracing is never lost.
+Ledger operations go through synchronous Feign calls to ledger-service, not Kafka.
+Every event message carries an X-Trace-Id header when one is present in MDC.
 ```
 
 ### 5.6 Optimistic Locking + Retry
@@ -501,7 +531,8 @@ static void rethrowIfClientError(Throwable cause) {
 | Gateway | `TraceIdFilter` generates a UUID (if the inbound request has no `X-Trace-Id`) |
 | Java services | `TraceFilter` (servlet, `HIGHEST_PRECEDENCE`) writes to SLF4J MDC; `logback-spring.xml` renders `[traceId=...]` |
 | Java Feign outbound | `FeignTraceInterceptor` automatically copies it from MDC to the header |
-| Kafka | `PaymentEventProducer` writes it to the message header; `PaymentEventConsumer` / Go consumer / Python middleware read it back |
+| Temporal | `TraceContextPropagator` carries MDC `traceId` from `WorkflowStartStep` into the workflow and every activity |
+| Kafka | `PaymentEventProducer` writes it to the message header; `RailSettlementConsumer` / Go consumer read it back |
 | Python (risk) | FastAPI `trace_middleware` propagates it and attaches it to logs |
 | Go (notification) | `extractTraceId(headers)` parses it from the Kafka header |
 
@@ -665,8 +696,11 @@ payflow-engine/
 │       ├── controller/
 │       │   └── PaymentController.java          # REST API entry point (incl. request record DTOs)
 │       ├── service/
-│       │   ├── PaymentService.java             # Payment orchestration (main flow + async processing + Saga compensation)
+│       │   ├── PaymentService.java             # Payment creation (delegates to pipeline), startProcessing dispatch + queries
 │       │   ├── RefundService.java              # Refund saga (lock held until commit, cumulative refund cap)
+│       │   ├── RailProcessing.java             # Rail activity entry points: submit, settle, recheck (replaced the sweeper)
+│       │   ├── RailSubmissionService.java      # Payer lock, PROCESSING claim, hold, SUBMITTED, cancellation
+│       │   ├── RailSettlementService.java      # Claim the result, then ledger + capture or release
 │       │   └── pipeline/
 │       │       ├── PaymentCreationPipeline.java # Pipeline orchestrator
 │       │       ├── PaymentCreationContext.java  # Pipeline context (incl. shortCircuit)
@@ -676,7 +710,14 @@ payflow-engine/
 │       │           ├── IdempotencyStep.java     # Step 1: idempotency reservation
 │       │           ├── OrderPersistStep.java    # Step 2: order persistence
 │       │           ├── RiskCheckStep.java       # Step 3: risk check
-│       │           └── EventPublishStep.java    # Step 4: event publishing
+│       │           └── WorkflowStartStep.java   # Step 4: start Temporal workflow
+│       ├── workflow/
+│       │   ├── PaymentWorkflow.java            # Workflow interface + railSettled signal
+│       │   ├── PaymentWorkflowImpl.java        # Dispatch, INTERNAL Saga (pre-transfer only), reconciliation, rail wait loop
+│       │   ├── PaymentWorkflowIds.java         # payment-{paymentId} (start and signal)
+│       │   ├── PaymentActivities.java          # Activity interface (dispatch, forward steps, compensations, status, rails)
+│       │   ├── PaymentActivitiesImpl.java      # Activity implementations (Feign + Kafka + audit)
+│       │   └── PaymentWorkflowInput.java       # Workflow input DTO
 │       ├── dto/
 │       │   ├── CreatePaymentResponse.java
 │       │   ├── PaymentResponse.java
@@ -706,13 +747,16 @@ payflow-engine/
 │       │   └── AuditController.java            # /api/v1/audit/{logs|trace|resource}
 │       ├── mq/
 │       │   ├── PaymentEventProducer.java       # Kafka producer (writes the X-Trace-Id header)
-│       │   └── PaymentEventConsumer.java       # Kafka consumer (reads X-Trace-Id, triggers processPaymentAsync)
+│       │   ├── RailSettlementConsumer.java     # rail.settlement → railSettled signal (reads X-Trace-Id)
+│       │   └── KafkaTraceHeaders.java          # Restores X-Trace-Id from a Kafka header into MDC
 │       ├── config/
 │       │   ├── IdempotencyFilter.java          # Idempotency interceptor (Redis SETNX)
 │       │   ├── KafkaConfig.java                # Kafka config
 │       │   ├── WebConfig.java                  # Web config
 │       │   ├── TraceFilter.java                # Inbound X-Trace-Id → MDC
-│       │   └── FeignTraceInterceptor.java      # Injects traceId into outbound Feign calls
+│       │   ├── FeignTraceInterceptor.java      # Injects traceId into outbound Feign calls
+│       │   ├── TemporalConfig.java             # Temporal WorkflowClient + worker registration
+│       │   └── TraceContextPropagator.java     # Carries MDC traceId into workflows and activities
 │       └── exception/
 │           ├── PaymentException.java
 │           └── GlobalExceptionHandler.java     # Incl. OptimisticLockException → 409
@@ -840,15 +884,37 @@ The freeze reserves funds before transfer. External rails keep that reservation 
 └──────────────────────────────────────────────────────────┘
 ```
 
+### 8.5 Why Temporal instead of Kafka choreography?
+
+The earlier architecture coordinated fulfillment through Kafka event choreography (`payment.created` → consumer → hand-written try/catch with boolean flags). That approach had several problems:
+- The flow was spread across consumers, making the global state hard to trace
+- Process state was lost on a crash, with no way to resume from the last completed step
+- Retries and compensation (rollback) had to be implemented and maintained by hand
+
+Temporal **workflow orchestration** solves these:
+```
+Visibility:   Temporal UI shows every activity's status and full execution history
+Reliability:  built-in retries, timeouts, and deduplication (workflow ID = payment-{id})
+Compensation: Saga pattern — every step before the transfer registers its inverse;
+              after the transfer nothing is reversed (RECONCILE_REQUIRED instead)
+Durability:   workflow state is persisted, so execution resumes after a service restart
+Waiting:      an external payment waits for its settlement signal with a durable timer,
+              so a per-order recheck replaces the table-scanning sweeper
+```
+
+Kafka is kept for notification broadcast (`payment.completed` / `payment.failed` / `notification.send`) and as the transport to the rail simulator (`rail.submission` / `rail.settlement`); the settlement message is turned into a workflow signal on arrival.
+
 ---
 
-### 8.5 Known limitations
+### 8.6 Known limitations
 
 - The simulated rails use AUD throughout. FX, ISO 20022 messaging and external-rail refunds are outside the demo.
 - Ledger `verifyBalance` sums DEBIT and CREDIT entry types. Actual postings use PAYMENT and REVERSAL, so the endpoint cannot verify those postings.
 - Async audit writes can lose the caller’s MDC trace ID. Payment resource IDs also support audit queries.
-- Creation publishes `payment.created` inside its database transaction. Kafka delivery and database commit can race.
+- Creation starts the Temporal workflow inside its database transaction, so `startProcessing` can run before the commit. It then fails with `NOT_FOUND` and Temporal retries it (up to 3 attempts). If the transaction rolls back after the start, the workflow fails without moving money.
+- An INTERNAL freeze or transfer whose response is lost (timeout) is not retried and is treated as not done; such orders need manual reconciliation.
 - Completion and failure notifications are fire-and-forget. A terminal database state can outlive a lost notification.
+- Nothing scans for external orders without a running workflow. An operator who cancels or terminates a payment workflow takes over its order; a later settlement is still applied by the consumer.
 
 ## 9. Local Setup Guide
 
@@ -870,8 +936,8 @@ The freeze reserves funds before transfer. External rails keep that reservation 
 git clone https://github.com/larryaus/payflow-engine.git
 cd payflow-engine
 
-# 2. Start the infrastructure (PostgreSQL + Redis + Kafka)
-docker-compose up -d postgres redis kafka
+# 2. Start the infrastructure (PostgreSQL + Redis + Kafka + Temporal)
+docker-compose up -d postgres redis kafka temporal temporal-ui
 
 # 3. Wait for the infrastructure to be ready (about 10-15 seconds)
 echo "Waiting for infrastructure..."
@@ -985,10 +1051,12 @@ Once everything is up, the services listen on the following ports:
 │ Risk Service                     │ 8084   │ http://localhost:8084    │
 │ Notification Service             │ 8085   │ http://localhost:8085    │
 │ Rail Simulator                   │ 8086   │ http://localhost:8086    │
+│ Temporal UI                      │ 8088   │ http://localhost:8088    │
 ├──────────────────────────────────┼────────┼──────────────────────────┤
 │ PostgreSQL                       │ 5432   │ localhost:5432           │
 │ Redis                            │ 6379   │ localhost:6379           │
 │ Kafka                            │ 9092   │ localhost:9092           │
+│ Temporal Server                  │ 7233   │ localhost:7233           │
 └──────────────────────────────────┴────────┴──────────────────────────┘
 ```
 

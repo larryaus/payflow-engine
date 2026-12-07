@@ -55,7 +55,8 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * processPaymentAsync 的 Saga 路径。
+ * startProcessing 的去重与分派 (内部转账在账户锁内认领), 以及外部渠道的提交 (RailProcessing.submit)。
+ * 内部转账的 Saga 路径见 PaymentWorkflowTest, 外部渠道在工作流里的结算与定时检查见 RailWorkflowTest。
  *
  * 仓库用一个按 @Version 校验的内存实现代替: 与 JPA 对游离实体的 merge 一样,
  * save() 返回带新版本号的副本, 用旧版本号再次保存会抛乐观锁异常。
@@ -77,6 +78,7 @@ class PaymentServiceTest {
     private RLock lock;
     private Payee externalPayee;
     private RailSubmissionService submission;
+    private RailProcessing rails;
     private PaymentService service;
 
     @BeforeEach
@@ -100,130 +102,87 @@ class PaymentServiceTest {
         externalPayee = new Payee();
         PayeeRepository payees = mock(PayeeRepository.class);
         when(payees.findByPayeeId(EXTERNAL_PAYEE)).thenReturn(Optional.of(externalPayee));
-        submission = new RailSubmissionService(repository, payees, accountClient, eventProducer,
-                new RailAccountLock(redisson), new RailReconciliation(repository, auditService, new ObjectMapper()),
-                auditService);
-        service = new PaymentService(repository, mock(PaymentCreationPipeline.class), accountClient,
-                ledgerClient, eventProducer, redisson, auditService, submission);
+        RailAccountLock accountLock = new RailAccountLock(redisson);
+        RailReconciliation reconciliation = new RailReconciliation(repository, auditService, new ObjectMapper());
+        submission = new RailSubmissionService(repository, payees, accountClient, eventProducer, accountLock,
+                reconciliation, auditService);
+        RailSettlementService settlement = new RailSettlementService(repository, accountClient, ledgerClient,
+                eventProducer, accountLock, reconciliation, auditService);
+        rails = new RailProcessing(repository, submission, settlement, accountLock, auditService);
+        service = new PaymentService(repository, mock(PaymentCreationPipeline.class), accountLock);
 
         store.insert(order(PaymentStatus.PENDING));
     }
 
     @Test
-    void happyPathCompletesWithoutFallingIntoReconciliation() {
-        service.processPaymentAsync(PAYMENT_ID);
+    void internalOrderIsClaimedUnderTheAccountLockWithoutMoneyCalls() throws Exception {
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.INTERNAL);
 
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.COMPLETED);
-        InOrder flow = inOrder(accountClient, ledgerClient);
-        flow.verify(accountClient).freezeAmount(PAYER, AMOUNT);
-        flow.verify(ledgerClient).createEntry(PAYMENT_ID, PAYER, PAYEE, AMOUNT);
-        flow.verify(accountClient).transfer(PAYER, PAYEE, AMOUNT);
-        verify(eventProducer, times(1)).sendPaymentCompleted(any());
-        verifyAudited("RECONCILE_REQUIRED", never());
-        verifyAudited("PAYMENT_COMPLETED", times(1));
-        verify(lock).unlock();
+        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
+        InOrder claim = inOrder(lock, repository);
+        claim.verify(lock).tryLock(anyLong(), anyLong(), any(TimeUnit.class));
+        claim.verify(repository).save(any());
+        claim.verify(lock).unlock();
+        verifyNoInteractions(accountClient, ledgerClient, eventProducer);
     }
 
     @Test
-    void freezeFailureMarksFailedWithNothingToCompensate() {
-        doThrow(new PaymentException("SERVICE_UNAVAILABLE", "down")).when(accountClient).freezeAmount(PAYER, AMOUNT);
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
-        verify(ledgerClient, never()).createEntry(anyString(), anyString(), anyString(), anyLong());
-        verify(ledgerClient, never()).reverseEntry(anyString(), anyString(), anyString(), anyLong());
-        verify(accountClient, never()).unfreezeAmount(anyString(), anyLong());
-        verify(accountClient, never()).transfer(anyString(), anyString(), anyLong());
-        verify(eventProducer).sendPaymentFailed(any(), eq("down"));
-    }
-
-    @Test
-    void ledgerFailureUnfreezes() {
-        doThrow(new PaymentException("SERVICE_UNAVAILABLE", "ledger down"))
-                .when(ledgerClient).createEntry(PAYMENT_ID, PAYER, PAYEE, AMOUNT);
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
-        verify(accountClient).unfreezeAmount(PAYER, AMOUNT);
-        verify(ledgerClient, never()).reverseEntry(anyString(), anyString(), anyString(), anyLong());
-        verify(accountClient, never()).transfer(anyString(), anyString(), anyLong());
-    }
-
-    @Test
-    void transferFailureReversesLedgerThenUnfreezes() {
-        doThrow(new PaymentException("SERVICE_UNAVAILABLE", "transfer down"))
-                .when(accountClient).transfer(PAYER, PAYEE, AMOUNT);
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
-        InOrder compensation = inOrder(ledgerClient, accountClient);
-        compensation.verify(ledgerClient).reverseEntry(PAYMENT_ID, PAYER, PAYEE, AMOUNT);
-        compensation.verify(accountClient).unfreezeAmount(PAYER, AMOUNT);
-        verify(eventProducer).sendPaymentFailed(any(), eq("transfer down"));
-    }
-
-    @Test
-    void unfreezeStillRunsWhenLedgerReversalFails() {
-        doThrow(new PaymentException("SERVICE_UNAVAILABLE", "transfer down"))
-                .when(accountClient).transfer(PAYER, PAYEE, AMOUNT);
-        doThrow(new PaymentException("SERVICE_UNAVAILABLE", "ledger down"))
-                .when(ledgerClient).reverseEntry(PAYMENT_ID, PAYER, PAYEE, AMOUNT);
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        verify(accountClient).unfreezeAmount(PAYER, AMOUNT);
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
-    }
-
-    @Test
-    void failureAfterTransferNeverCompensates() {
-        doThrow(new RuntimeException("kafka metadata timeout"))
-                .when(eventProducer).sendPaymentCompleted(any());
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.COMPLETED);
-        verify(ledgerClient, never()).reverseEntry(anyString(), anyString(), anyString(), anyLong());
-        verify(accountClient, never()).unfreezeAmount(anyString(), anyLong());
-        verifyAudited("RECONCILE_REQUIRED", times(1));
-    }
-
-    @Test
-    void failedCompletedSaveIsFinalizedFromAFreshRead() {
-        store.failNextSaveOf(PaymentStatus.COMPLETED);
-
-        service.processPaymentAsync(PAYMENT_ID);
-
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.COMPLETED);
-        verify(accountClient, never()).unfreezeAmount(anyString(), anyLong());
-        verify(ledgerClient, never()).reverseEntry(anyString(), anyString(), anyString(), anyLong());
-        verifyAudited("RECONCILE_REQUIRED", times(1));
-        verify(eventProducer, times(1)).sendPaymentCompleted(any());
-    }
-
-    @Test
-    void busyAccountLockFailsThePendingOrder() throws Exception {
+    void busyAccountLockLeavesThePendingOrderForTheWorkflowToFail() throws Exception {
         when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(false);
         when(lock.isHeldByCurrentThread()).thenReturn(false);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.ACCOUNT_BUSY);
 
-        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
-        verifyNoInteractions(accountClient, ledgerClient);
-        verify(eventProducer).sendPaymentFailed(any(), anyString());
+        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(accountClient, ledgerClient, eventProducer);
         verify(lock, never()).unlock();
     }
 
     @Test
-    void redeliveredMessageForNonPendingOrderIsSkipped() {
-        store.insert(order(PaymentStatus.PROCESSING));
+    void internalClaimRechecksPendingAfterAcquiringLock() throws Exception {
+        when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenAnswer(inv -> {
+            anotherWorkerClaimsProcessing();
+            return true;
+        });
 
-        service.processPaymentAsync(PAYMENT_ID);
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.SKIP);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
+        verifyNoInteractions(accountClient, ledgerClient, eventProducer);
+        verify(lock).unlock();
+    }
+
+    @Test
+    void redeliveredStartForNonPendingOrderIsSkipped() {
+        store.insert(order(PaymentStatus.PROCESSING));
+
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.SKIP);
+
+        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
+        verifyNoInteractions(accountClient, ledgerClient, eventProducer);
+    }
+
+    @Test
+    void orderMarkedForReconciliationIsSkipped() {
+        PaymentOrder marked = order(PaymentStatus.PENDING);
+        marked.setReconcileNote("manual investigation");
+        store.insert(marked);
+
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.SKIP);
+
+        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(accountClient, ledgerClient, eventProducer);
+    }
+
+    @Test
+    void externalOrderIsOnlyDispatchedForTheWorkflowToSubmit() throws Exception {
+        insertExternalPending();
+
+        assertThat(service.startProcessing(PAYMENT_ID)).isEqualTo(ProcessingRoute.EXTERNAL);
+
+        assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PENDING);
+        verify(lock, never()).tryLock(anyLong(), anyLong(), any(TimeUnit.class));
+        verify(repository, never()).save(any());
         verifyNoInteractions(accountClient, ledgerClient, eventProducer);
     }
 
@@ -239,7 +198,7 @@ class PaymentServiceTest {
             return null;
         }).when(eventProducer).sendRailSubmission(any(), eq(externalPayee));
 
-        service.processPaymentAsync(PAYMENT_ID);
+        assertThat(rails.submit(PAYMENT_ID)).isEqualTo(RailProgress.IN_FLIGHT);
 
         InOrder flow = inOrder(accountClient, eventProducer);
         flow.verify(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
@@ -263,7 +222,7 @@ class PaymentServiceTest {
             return null;
         }).when(accountClient).releaseHold(PAYMENT_ID, PAYER);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(held.get()).isFalse();
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
@@ -275,11 +234,11 @@ class PaymentServiceTest {
     }
 
     @Test
-    void ambiguousSubmittedCommitLeavesHoldAndSubmissionForSweeper() {
+    void ambiguousSubmittedCommitLeavesHoldAndSubmissionForTheRecheck() {
         insertExternalPending();
         store.loseNextSaveReplyOf(PaymentStatus.SUBMITTED);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.SUBMITTED);
         verify(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
@@ -289,12 +248,12 @@ class PaymentServiceTest {
     }
 
     @Test
-    void publishFailureLeavesCommittedSubmissionForSweeper() {
+    void publishFailureLeavesCommittedSubmissionForTheRecheck() {
         insertExternalPending();
         doThrow(new IllegalStateException("lost Kafka acknowledgement"))
                 .when(eventProducer).sendRailSubmission(any(), eq(externalPayee));
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.SUBMITTED);
         verify(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
@@ -312,7 +271,7 @@ class PaymentServiceTest {
             return true;
         });
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
         verifyNoInteractions(accountClient, ledgerClient, eventProducer);
@@ -327,7 +286,7 @@ class PaymentServiceTest {
             return false;
         });
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
         verifyNoInteractions(accountClient, ledgerClient, eventProducer);
@@ -343,7 +302,7 @@ class PaymentServiceTest {
             throw new IllegalStateException("hold acknowledgement lost");
         }).when(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
 
-        assertThatThrownBy(() -> service.processPaymentAsync(PAYMENT_ID)).isSameAs(databaseUnavailable);
+        assertThatThrownBy(() -> rails.submit(PAYMENT_ID)).isSameAs(databaseUnavailable);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PROCESSING);
         verify(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
@@ -364,7 +323,7 @@ class PaymentServiceTest {
             return store.save(updating);
         }).when(repository).save(any());
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
         InOrder flow = inOrder(accountClient, eventProducer);
@@ -381,7 +340,7 @@ class PaymentServiceTest {
         when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(false);
         when(lock.isHeldByCurrentThread()).thenReturn(false);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
         verifyNoInteractions(accountClient, ledgerClient);
@@ -396,7 +355,7 @@ class PaymentServiceTest {
         doThrow(badRequest("{\"error_code\":\"INVALID_STATE\",\"message\":\"Insufficient available balance for freeze\"}"))
                 .when(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
         verify(accountClient).releaseHold(PAYMENT_ID, PAYER);
@@ -416,7 +375,7 @@ class PaymentServiceTest {
         insertExternalPending();
         doThrow(new IllegalStateException()).when(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.FAILED);
         verify(eventProducer).sendPaymentFailed(any(), eq("Cancelled before rail submission: IllegalStateException"));
@@ -434,7 +393,7 @@ class PaymentServiceTest {
             return true;
         });
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         assertThat(store.status(PAYMENT_ID)).isEqualTo(PaymentStatus.PENDING);
         verifyNoInteractions(accountClient, ledgerClient, eventProducer);
@@ -445,7 +404,7 @@ class PaymentServiceTest {
         insertExternalPending();
         doThrow(conflict("HOLD_CONFLICT")).when(accountClient).createHold(PAYMENT_ID, PAYER, AMOUNT);
 
-        service.processPaymentAsync(PAYMENT_ID);
+        rails.submit(PAYMENT_ID);
 
         PaymentOrder order = store.find(PAYMENT_ID).orElseThrow();
         assertThat(order.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
@@ -464,7 +423,7 @@ class PaymentServiceTest {
         FeignException contention = conflict("CONCURRENT_MODIFICATION");
         doThrow(contention).when(accountClient).releaseHold(PAYMENT_ID, PAYER);
 
-        assertThatThrownBy(() -> service.processPaymentAsync(PAYMENT_ID)).isSameAs(contention);
+        assertThatThrownBy(() -> rails.submit(PAYMENT_ID)).isSameAs(contention);
 
         PaymentOrder order = store.find(PAYMENT_ID).orElseThrow();
         assertThat(order.getStatus()).isEqualTo(PaymentStatus.CANCELLING);
