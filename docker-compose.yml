@@ -38,7 +38,7 @@ services:
   temporal:
     image: temporalio/auto-setup:1.24.2
     environment:
-      - DB=postgresql
+      - DB=postgres12
       - DB_PORT=5432
       - POSTGRES_USER=payflow
       - POSTGRES_PWD=payflow_secret
